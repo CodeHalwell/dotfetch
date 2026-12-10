@@ -18,9 +18,12 @@ from typing import TYPE_CHECKING, Any
 
 from dotfetch.schema.base import (
     RECONSTRUCTED_STRING_FORMATS,
+    compile_schema_pattern,
     describe_path,
     json_identity_key,
+    pattern_input_limit,
     schema_declares_null,
+    unusable_pattern_reason,
 )
 from dotfetch.schema.base import (
     check_json_constraints as _check_constraints,
@@ -135,7 +138,7 @@ def _applies_at_runtime(key: str, value: Any) -> bool:
         if not isinstance(value, str) or not value:
             return False
         try:
-            re.compile(value)
+            compile_schema_pattern(value)
         except re.error:
             return False
         return True
@@ -146,7 +149,7 @@ def _applies_at_runtime(key: str, value: Any) -> bool:
             if not isinstance(regex, str):
                 return False
             try:
-                re.compile(regex)
+                compile_schema_pattern(regex)
             except re.error:
                 return False
         return True
@@ -371,7 +374,7 @@ class ExecutionEngine:
     Execution engine for tool calls.
 
     Handles:
-    - Permission checks (policy + capabilities)
+    - Permission checks (security policy, including its capability allow-list)
     - Argument validation
     - Circuit breaker logic
     - Retries, back-off, and timeouts
@@ -511,6 +514,25 @@ class ExecutionEngine:
         normalized = self._normalize_arguments(tool, call.arguments)
         if normalized is not call.arguments:
             call = call.model_copy(update={"arguments": normalized})
+
+        # Capability gate. A property of the tool and the policy alone, so it
+        # is settled before anything that costs work or budget: a caller who
+        # may not use this tool learns nothing about its health, its quota or
+        # whether their arguments were well formed.
+        missing_caps = self._missing_capabilities(tool)
+        if missing_caps:
+            return await self._finish(
+                call,
+                ExecutionStatus.PERMISSION_DENIED,
+                queued_at,
+                trace_id,
+                span_id,
+                error=(
+                    f"Tool '{tool.name}' requires capabilities this fetcher's security "
+                    f"policy does not grant: {', '.join(missing_caps)}"
+                ),
+                error_type="PermissionDeniedError",
+            )
 
         # Check circuit breaker
         cb_result = await self._check_circuit_breaker(tool, call, queued_at, trace_id, span_id)
@@ -923,6 +945,18 @@ class ExecutionEngine:
                 error="Circuit breaker is open due to repeated failures",
             )
         return None
+
+    def _missing_capabilities(self, tool: ToolDefinition) -> list[str]:
+        """Capabilities ``tool`` declares that the security policy withholds.
+
+        ``getattr``: a replacement policy predating ``missing_capabilities``
+        must keep working, exactly as the ``check_permission`` keywords are
+        probed rather than assumed. Such a policy restricts nothing here.
+        """
+        check = getattr(self._security_policy, "missing_capabilities", None)
+        if not callable(check):
+            return []
+        return list(check(tool) or [])
 
     async def _check_security_policy(
         self,
@@ -1387,21 +1421,30 @@ class ExecutionEngine:
                 if not isinstance(regex, str):
                     continue
                 try:
-                    compiled = re.compile(regex)
+                    compiled = compile_schema_pattern(regex)
                 except re.error as exc:
                     # Same fail-open reasoning as ``pattern``: an ECMA-only
                     # regex must not make every call fail, but the author
                     # needs to know it isn't enforced.
                     logger.warning(
                         "%s declares patternProperties %r that "
-                        "Python's re cannot compile (%s); those keys are "
+                        "%s (%s); those keys are "
                         "not validated.",
                         describe_path(path),
                         regex,
+                        unusable_pattern_reason(exc),
                         exc,
                     )
                     continue
+                limit = pattern_input_limit(regex)
                 for prop_name, prop_value in value.items():
+                    if isinstance(prop_name, str) and len(prop_name) > limit:
+                        return (
+                            False,
+                            matched,
+                            f"{describe_path(path)} has a key too long to check against "
+                            f"patternProperties (more than {limit} characters)",
+                        )
                     if not compiled.search(prop_name):
                         continue
                     matched.add(prop_name)

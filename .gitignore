@@ -52,6 +52,10 @@ coverage.xml
 
 # Environments
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 .venv
 env/
 venv/

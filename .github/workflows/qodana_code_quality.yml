@@ -10,17 +10,22 @@ on:
 jobs:
   qodana:
     runs-on: ubuntu-latest
+    # Read-only on the repository: the scan reports through checks and PR
+    # comments and never pushes (pr-mode is off, no auto-fix), and on an
+    # unprotected default branch `contents: write` is a token that can push
+    # straight to main from a third-party action.
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       checks: write
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}  # to check out the actual pull request commit, not the merge commit
           fetch-depth: 0  # a full history is required for pull request analysis
+          persist-credentials: false
       - name: 'Qodana Scan'
-        uses: JetBrains/qodana-action@v2026.1
+        uses: JetBrains/qodana-action@1821afab1081df1409b6e6ba0154d83e5c677ade # v2026.1
         with:
           pr-mode: false
         env:

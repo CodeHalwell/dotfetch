@@ -129,7 +129,7 @@ for each framework's install command, static tools, and live selection hook.
 
 - **Semantic tool routing:** reduce prompt context by retrieving top-k relevant tools instead of injecting every tool.
 - **Register once, run anywhere:** emit schemas for OpenAI (Chat Completions and Responses), Anthropic, Gemini, Mistral, Groq, and Microsoft Agent Framework dialects — plus the framework-native adapters, MCP, and A2A paths below.
-- **Secure execution:** run tools through policies, capabilities, timeouts, retries, rate limits, circuit breakers, callbacks, and telemetry. Batch and streaming tool calls are supported via `execute_batch()` and `execute_tool_calls()`.
+- **Secure execution:** run tools through policies, capability allow-lists (`SecurityPolicy(allowed_capabilities=[...])`), timeouts, retries, rate limits, circuit breakers, callbacks, and telemetry. Batch and streaming tool calls are supported via `execute_batch()` and `execute_tool_calls()`.
 - **Persistence and retrieval:** use in-memory defaults, LanceDB, Qdrant, Chroma, pgvector, OpenAI/Azure/Nomic/sentence-transformers embeddings, and Cohere / cross-encoder / System One rerankers.
 - **Framework coverage:** Microsoft Agent Framework plus LangChain, LangGraph, LlamaIndex, CrewAI, Google ADK, Pydantic AI, OpenAI Agents SDK, Haystack, Agno, Strands Agents, and DSPy.
 - **MCP both ways:** consume local (stdio) and remote (Streamable HTTP / SSE) MCP servers, and serve your registry to Claude Desktop, Claude Code or any remote client with `fetcher.serve_mcp()` / `dotfetch serve-mcp --module my_app.tools` — two meta-tools instead of the whole tool list.

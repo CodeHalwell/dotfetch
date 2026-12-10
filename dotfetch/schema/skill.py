@@ -84,6 +84,21 @@ class Skill(BaseModel):
 
     _reject_newline_identifiers = field_validator("name", "namespace")(reject_newlines)
 
+    @field_validator("name")
+    @classmethod
+    def _reject_dotted_name(cls, value: str) -> str:
+        """Keep ``.`` for the namespace separator.
+
+        A skill is stored under ``f"{namespace}.{name}"``, so a dot in the
+        name let ``("acme", "prod.deploy")`` overwrite
+        ``("acme.prod", "deploy")``.
+        """
+        if "." in value:
+            raise ValueError(
+                "Skill name must not contain '.'; put the prefix in the namespace instead"
+            )
+        return value
+
     @property
     def qualified_name(self) -> str:
         """Return namespace.name identifier."""

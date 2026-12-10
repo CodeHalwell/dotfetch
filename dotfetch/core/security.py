@@ -111,6 +111,7 @@ class SecurityPolicy:
         require_confirmation: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         max_requests_per_minute: int = 60,
+        allowed_capabilities: typing.Iterable[ToolCapability | str] | None = None,
     ) -> None:
         """
         Initialize security policy.
@@ -119,6 +120,13 @@ class SecurityPolicy:
             require_confirmation: List of tool name patterns requiring confirmation
             allowed_domains: List of allowed domains for external API access
             max_requests_per_minute: Maximum requests per minute
+            allowed_capabilities: The capabilities callers of this fetcher
+                hold. ``None`` (the default) places no restriction. Any other
+                value -- an empty list included, which grants nothing -- makes
+                the executor refuse a tool that declares a capability outside
+                it, and hides such tools from retrieval. A tool declaring no
+                capabilities is unaffected, so label the tools you mean to
+                restrict.
         """
         self.require_confirmation = require_confirmation or [
             "delete_*",
@@ -129,6 +137,26 @@ class SecurityPolicy:
         self.allowed_domains = allowed_domains or []
         self.max_requests_per_minute = max_requests_per_minute
         self._request_timestamps: list[float] = []
+        self.allowed_capabilities: frozenset[str] | None = (
+            None
+            if allowed_capabilities is None
+            else frozenset(getattr(cap, "value", cap) for cap in allowed_capabilities)
+        )
+
+    def missing_capabilities(self, tool: ToolDefinition) -> list[str]:
+        """Capabilities ``tool`` declares that this policy does not grant.
+
+        Empty when the policy places no capability restriction, or when the
+        tool needs nothing beyond what is granted. The executor refuses a call
+        for which this is non-empty; retrieval leaves such tools out.
+        """
+        if self.allowed_capabilities is None:
+            return []
+        return sorted(
+            value
+            for value in (getattr(cap, "value", cap) for cap in tool.capabilities)
+            if value not in self.allowed_capabilities
+        )
 
     def check_permission(
         self,
@@ -272,10 +300,16 @@ class SecurityPolicy:
         """Recursively extract all string values from a data structure."""
         if isinstance(data, str):
             yield data
+        elif isinstance(data, (bytes, bytearray)):
+            # A URL handed over as bytes reaches the tool just the same.
+            yield bytes(data).decode("utf-8", errors="replace")
         elif isinstance(data, dict):
-            for value in data.values():
+            for key, value in data.items():
+                # Keys travel to the tool too (``{"<url>": ...}`` maps).
+                if isinstance(key, (str, bytes, bytearray)):
+                    yield from self._extract_all_strings(key)
                 yield from self._extract_all_strings(value)
-        elif isinstance(data, (list, tuple)):
+        elif isinstance(data, (list, tuple, set, frozenset)):
             for item in data:
                 yield from self._extract_all_strings(item)
 
@@ -288,38 +322,7 @@ class SecurityPolicy:
         # avoiding matching inline comments
         url_pattern = r"(?:https?|ftps?|file)://[^\s\"\'<>]+|//(?:[a-zA-Z0-9][-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}|localhost)\b[-a-zA-Z0-9()@:%_\+.~#?&//=]*"
         for url_match in re.finditer(url_pattern, value, re.IGNORECASE):
-            try:
-                url = url_match.group(0)
-                # Repeatedly unquote to handle double/triple encoding bypasses
-                prev_url = ""
-                for _ in range(5):
-                    if url == prev_url:
-                        break
-                    prev_url = url
-                    url = urllib.parse.unquote(url)
-
-                # Normalize backslashes to forward slashes to prevent SSRF bypasses
-                # (e.g. evil.com\@example.com)
-                url = url.replace("\\", "/")
-
-                parsed = urllib.parse.urlparse(url)
-
-                try:
-                    # Accessing port triggers parsing that catches invalid ports
-                    # like http://example.com:evil.com
-                    _ = parsed.port
-                except ValueError:
-                    # Invalid port, fail the validation to avoid SSRF bypasses
-                    # where downstream clients parse the malformed port differently
-                    domains.add("<invalid_domain>")
-                    continue
-
-                if parsed.scheme.lower() == "file" or not parsed.hostname:
-                    domains.add("<invalid_domain>")
-                else:
-                    domains.add(parsed.hostname)
-            except Exception:
-                pass
+            domains.update(self._hosts_for_url(url_match.group(0)))
 
         # Block data URIs that reference external resources
         if re.search(r"data:\s*[^;,]+", value, re.IGNORECASE) and "data:" in value.lower():
@@ -332,9 +335,63 @@ class SecurityPolicy:
 
         return domains
 
+    @staticmethod
+    def _hosts_for_url(url: str) -> set[str]:
+        """Every host an HTTP client might connect to for ``url``.
+
+        The policy does not make the request; a tool's HTTP client does, and
+        it parses the string *as given*. Decoding first and parsing second
+        (what this method used to do) therefore asks about a different URL:
+        ``http://allowed.example%2F@evil.example/`` decodes to a URL whose
+        host is ``allowed.example``, while httpx, requests, urllib3 and
+        urllib all read ``allowed.example%2F`` as userinfo and connect to
+        ``evil.example``. The same holds for ``%23``, ``%3F`` and a
+        backslash before the ``@``.
+
+        So the string is read every way a client could read it -- raw, with
+        backslashes as slashes (the WHATWG reading), and after each round of
+        percent-decoding -- and *every* host found is returned. The caller
+        requires all of them to be allowed, which makes a parser differential
+        a denial rather than a bypass.
+        """
+        hosts: set[str] = set()
+        variants: list[str] = []
+        current = url
+        for _ in range(6):
+            for candidate in (current, current.replace("\\", "/")):
+                if candidate not in variants:
+                    variants.append(candidate)
+            decoded = urllib.parse.unquote(current)
+            if decoded == current:
+                break
+            current = decoded
+        else:
+            # Still changing after six rounds: nothing legitimate is encoded
+            # that deeply, and the next layer is one we have not looked at.
+            hosts.add("<invalid_domain>")
+
+        for candidate in variants:
+            try:
+                parsed = urllib.parse.urlparse(candidate)
+                # Accessing ``port`` validates it, catching
+                # ``http://example.com:evil.com`` -- which downstream clients
+                # may parse differently.
+                _ = parsed.port
+                hostname = parsed.hostname
+            except ValueError:
+                hosts.add("<invalid_domain>")
+                continue
+            if parsed.scheme.lower() == "file" or not hostname:
+                hosts.add("<invalid_domain>")
+                continue
+            # A trailing dot names the same host; clients accept both.
+            hosts.add(hostname.rstrip(".").lower() or "<invalid_domain>")
+        return hosts
+
     def _is_domain_allowed(self, domain: str) -> bool:
         """Check if a domain matches the allowed list."""
         for allowed in self.allowed_domains:
+            allowed = allowed.rstrip(".").lower()
             if allowed.startswith("*."):
                 suffix = allowed[2:]
                 # Match exactly the suffix or subdomains

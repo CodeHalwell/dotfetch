@@ -60,7 +60,10 @@ assets, including files attached by hand; other assets are left alone. Re-run
 the original failed workflow to retain its source commit. Starting a new run
 from an advanced branch for an already-tagged version is rejected; use the
 original workflow or prepare a new version. Release-triggered runs build their
-published tag rather than `main`.
+published tag rather than `main`, and that tag's commit must already be on
+`main`: the build job refuses to publish a commit to PyPI that `main` does not
+contain, for release-triggered and manual runs alike. TestPyPI runs may come
+from any branch.
 
 ## One-time setup
 

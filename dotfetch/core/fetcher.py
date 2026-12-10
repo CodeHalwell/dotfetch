@@ -137,6 +137,67 @@ def _check_diversity(diversity_factor: float) -> None:
         raise ValueError(f"diversity_factor must be between 0 and 1, got {diversity_factor!r}")
 
 
+def _offered_tool_names(tools: Sequence[Any]) -> set[str]:
+    """The names in a list of offered tools, whatever shape they are in.
+
+    Accepts what :meth:`DotFetch.retrieve_tools` returns in any dialect
+    (OpenAI ``{"function": {"name": ...}}``, Anthropic/MCP ``{"name": ...}``,
+    Gemini ``{"function_declarations": [...]}``), ``ToolDefinition`` and
+    ``ScoredTool`` objects, and plain names. Definitions contribute both
+    their bare and their qualified name.
+    """
+    names: set[str] = set()
+
+    def add(item: Any) -> None:
+        if isinstance(item, str):
+            names.add(item)
+            return
+        if isinstance(item, dict):
+            declarations = item.get("function_declarations") or item.get("functionDeclarations")
+            if isinstance(declarations, list):
+                for declaration in declarations:
+                    add(declaration)
+            function = item.get("function")
+            if isinstance(function, dict):
+                add(function)
+            if isinstance(item.get("name"), str):
+                names.add(item["name"])
+            return
+        inner = getattr(item, "tool", None)
+        target = inner if inner is not None else item
+        name = getattr(target, "name", None)
+        if isinstance(name, str):
+            names.add(name)
+            namespace = getattr(target, "namespace", None)
+            if isinstance(namespace, str):
+                names.add(f"{namespace}.{name}")
+
+    for item in tools:
+        add(item)
+    return names
+
+
+def _offered_namespaces(tools: Sequence[Any]) -> dict[str, list[str]]:
+    """Which namespaces each offered bare name was offered from, where known.
+
+    Only ``ToolDefinition`` and ``ScoredTool`` objects say. A provider schema
+    carries the bare name alone, so a name offered that way is absent here.
+    """
+    offered: dict[str, list[str]] = {}
+    for item in tools:
+        if isinstance(item, (str, dict)):
+            continue
+        inner = getattr(item, "tool", None)
+        target = inner if inner is not None else item
+        name = getattr(target, "name", None)
+        namespace = getattr(target, "namespace", None)
+        if isinstance(name, str) and isinstance(namespace, str):
+            known = offered.setdefault(name, [])
+            if namespace not in known:
+                known.append(namespace)
+    return offered
+
+
 class DotFetch:
     """
     Main facade for dotfetch.
@@ -1408,6 +1469,27 @@ class DotFetch:
         name = getattr(self._embedder, "model_name", None)
         return name if isinstance(name, str) and name else None
 
+    def _with_policy_capabilities(self, query: ToolQuery) -> ToolQuery:
+        """Narrow a query's permission context to what the security policy grants.
+
+        The executor refuses a tool whose capabilities the policy withholds,
+        so offering one to a model only buys a refused call. Intersecting
+        here keeps retrieval and execution agreeing, on the semantic and the
+        selector path alike (both filter through the router's rules). A
+        policy without ``allowed_capabilities`` leaves the query untouched.
+        """
+        allowed = getattr(self._security_policy, "allowed_capabilities", None)
+        if allowed is None:
+            return query
+        held = [
+            cap for cap in query.context.user_capabilities if getattr(cap, "value", cap) in allowed
+        ]
+        if len(held) == len(query.context.user_capabilities):
+            return query
+        return query.model_copy(
+            update={"context": query.context.model_copy(update={"user_capabilities": held})}
+        )
+
     async def retrieve(self, query: ToolQuery) -> RetrievalResult:
         """
         Core semantic routing function.
@@ -1421,6 +1503,8 @@ class DotFetch:
         Returns:
             RetrievalResult with scored tools
         """
+        query = self._with_policy_capabilities(query)
+
         # Deliberately no ``_ensure_initialized()`` up here: it opens the
         # vector store, which the selector path never reads. The router
         # fallback below opens it itself, as the skills/MCP paths do, so a
@@ -1961,6 +2045,8 @@ class DotFetch:
         timeout_ms: int | None = None,
         parallel: bool = True,
         retry_count: int | None = None,
+        tools: Sequence[Any] | None = None,
+        namespaces: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Run every tool call in ``response`` and format the results to send back.
 
@@ -1985,6 +2071,21 @@ class DotFetch:
                 share mutable state.
             retry_count: Per-call retry override; omitted uses execution configuration.
                 Set to zero to disable retries for this turn.
+            tools: The tools the model was offered this turn -- what
+                :meth:`retrieve_tools` returned (any dialect), definitions,
+                or plain names. When given, a call naming anything else is
+                refused rather than run. Pass it: the name in a tool call is
+                chosen by the model, and without this it is looked up in the
+                whole registry.
+            namespaces: Namespaces the calls may resolve in, in order of
+                preference. A bare name is looked up in these only (so a
+                same-named tool elsewhere cannot run instead) and a call
+                resolving outside them is refused.
+
+        A qualified ``namespace.name`` is refused unless ``tools`` or
+        ``namespaces`` covers it. Provider schemas only ever carry the bare
+        name, so a model that sends a qualified one is reaching for a tool it
+        was not shown.
 
         Returns:
             One provider-formatted tool result per call, in emission order.
@@ -2014,25 +2115,118 @@ class DotFetch:
             overrides["timeout_ms"] = timeout_ms
         if retry_count is not None:
             overrides["retry_count"] = retry_count
-        calls = [adapter.to_tool_call(p, **overrides) for p in payloads]
+        # One call the model got wrong must not cost it the others: a name
+        # ``ToolCall`` rejects (a newline in it, say) is answered with an
+        # error for that call alone, like any other failed call.
+        calls: list[ToolCall | None] = []
+        for payload in payloads:
+            try:
+                calls.append(adapter.to_tool_call(payload, **overrides))
+            except ValueError:
+                calls.append(None)
 
-        if parallel and len(calls) > 1:
-            results = await asyncio.gather(*(self.execute(call) for call in calls))
+        # The registry must be current before names are resolved against it.
+        await self._ensure_initialized()
+        await self.ensure_synced()
+        offered = _offered_tool_names(tools) if tools is not None else None
+        offered_from = _offered_namespaces(tools) if tools is not None else None
+        scoped: list[tuple[ToolCall | None, str | None]] = [
+            (None, "Invalid tool call: the tool name is not a valid tool name.")
+            if call is None
+            else self._scope_tool_call(call, offered, namespaces, offered_from)
+            for call in calls
+        ]
+
+        async def run(call: ToolCall | None, refusal: str | None) -> tuple[bool, Any]:
+            """Returns ``(is_error, content)`` for one call."""
+            if call is None or refusal is not None:
+                return True, f"Error: {refusal}"
+            result = await self.execute(call)
+            if result.status != ExecutionStatus.SUCCESS:
+                return True, f"Error: {result.error}"
+            return False, result.result
+
+        if parallel and len(scoped) > 1:
+            outcomes = await asyncio.gather(*(run(call, refusal) for call, refusal in scoped))
         else:
-            results = [await self.execute(call) for call in calls]
+            outcomes = [await run(call, refusal) for call, refusal in scoped]
 
-        formatted: list[dict[str, Any]] = []
-        for payload, result in zip(payloads, results):
-            is_error = result.status != ExecutionStatus.SUCCESS
-            formatted.append(
-                adapter.format_tool_result(
-                    payload.tool_name,
-                    f"Error: {result.error}" if is_error else result.result,
-                    payload.tool_call_id,
-                    is_error=is_error,
-                )
+        return [
+            adapter.format_tool_result(
+                payload.tool_name, content, payload.tool_call_id, is_error=is_error
             )
-        return formatted
+            for payload, (is_error, content) in zip(payloads, outcomes)
+        ]
+
+    def _scope_tool_call(
+        self,
+        call: ToolCall,
+        offered: set[str] | None,
+        namespaces: Sequence[str] | None,
+        offered_from: dict[str, list[str]] | None = None,
+    ) -> tuple[ToolCall, str | None]:
+        """Pin a model-issued call to what it may reach, or say why it may not.
+
+        Returns the call (namespace pinned where that is known) and a refusal
+        message, ``None`` when the call may run. A name that resolves to
+        nothing is passed through: the executor reports "not found" for it.
+
+        A bare name is not enough when the same name is registered in several
+        namespaces: left to the executor it resolves to the default namespace,
+        which need not be the tool that was offered. So it is pinned to the
+        namespace the offered definition came from, or to ``namespaces``, and
+        refused when neither says which tool was meant.
+        """
+        name = call.tool_name
+        qualified = "." in name
+        if offered is not None and name not in offered:
+            return call, (
+                f"Tool '{name}' was not among the tools offered for this turn; it was not run."
+            )
+        known = (offered_from or {}).get(name, []) if not qualified else []
+        if namespaces is None and offered is not None and not qualified:
+            for namespace in known:
+                if self._registry.get_tool(name, namespace) is not None:
+                    return call.model_copy(update={"namespace": namespace}), None
+            if known:
+                # Offered from a namespace that no longer has it. Left
+                # unpinned, the executor would fall back to a same-named tool
+                # elsewhere -- one that was never offered.
+                return call, (
+                    f"Tool '{name}' is no longer registered in the namespace it was "
+                    "offered from; it was not run."
+                )
+            if len(self._registry.namespaces_for_name(name)) > 1:
+                return call, (
+                    f"Tool '{name}' is registered in more than one namespace and the offered "
+                    "tools do not say which was meant; it was not run. Pass namespaces= to "
+                    "execute_tool_calls, or offer ToolDefinition objects."
+                )
+        if namespaces is not None:
+            if qualified:
+                namespace, _, bare = name.rpartition(".")
+                candidates = [namespace] if namespace in namespaces else []
+            else:
+                bare = name
+                candidates = [ns for ns in namespaces if not known or ns in known]
+            for namespace in candidates:
+                if self._registry.get_tool(bare, namespace) is not None:
+                    return call.model_copy(update={"tool_name": bare, "namespace": namespace}), None
+            if qualified or self._registry.namespaces_for_name(bare):
+                return call, (
+                    f"Tool '{name}' is outside the namespaces allowed for this turn; "
+                    "it was not run."
+                )
+            return call, None
+        if qualified and offered is None:
+            namespace, _, bare = name.rpartition(".")
+            if self._registry.get_tool(bare, namespace) is not None:
+                return call, (
+                    f"Tool '{name}' was addressed by a qualified name, which a provider "
+                    "tool call cannot legitimately carry; it was not run. Pass tools= or "
+                    "namespaces= to execute_tool_calls to allow it."
+                )
+        return call, None
 
     async def execute_batch(self, batch: BatchToolCall) -> BatchToolResult:
         """
@@ -2762,6 +2956,10 @@ class DotFetch:
         finally:
             await client.close()
 
+        # Execution builds its own clients from tool metadata, which carries
+        # no credentials; hand the config over so they send its headers.
+        self._executor._get_a2a_executor().register_config(config)
+
         # The agent itself becomes routable, described by its own card. A
         # registration made by hand keeps its wording and gains the card's
         # skills.
@@ -2893,18 +3091,56 @@ class DotFetch:
         """The registered A2A agents, optionally those of one namespace."""
         return self._a2a_manager.list(namespace)
 
-    def serve_a2a(self, host: str = "0.0.0.0", port: int = 8080) -> None:
+    def serve_a2a(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        *,
+        auth_token: str | None = None,
+        allowed_hosts: Sequence[str] | None = None,
+        allow_unauthenticated: bool = False,
+    ) -> None:
         """
         Start serving as an A2A agent.
 
+        The ``tool_execution`` skill runs any registered tool by name, so who
+        can reach this server decides who can run your tools.
+
         Args:
-            host: Host to bind to
+            host: Interface to bind. Loopback by default.
             port: Port to listen on
+            auth_token: When set, ``POST /tasks/send`` requires
+                ``Authorization: Bearer <auth_token>``. Clients built from
+                ``A2AAgentConfig(headers={"Authorization": "Bearer ..."})``
+                send it. The agent card stays public.
+            allowed_hosts: ``Host`` header values to accept
+                (``"agents.example.com"``, ``"10.0.0.5:8080"``, ``"name:*"``).
+                Defaults to the loopback names when ``host`` is loopback, which
+                is what stops a web page reaching the server by DNS rebinding.
+            allow_unauthenticated: Binding anything but loopback without an
+                ``auth_token`` is refused unless this is ``True`` -- for a
+                server that sits behind a proxy doing the authentication.
+
+        Raises:
+            ValueError: ``host`` is not loopback, no ``auth_token`` was given
+                and ``allow_unauthenticated`` is false.
 
         Note:
             This method requires FastAPI and uvicorn to be installed.
             Install with: pip install fastapi uvicorn (or uv add fastapi uvicorn)
         """
+        from dotfetch.servers.guard import is_loopback_host, loopback_host_patterns
+
+        loopback = is_loopback_host(host)
+        if not loopback and not auth_token and not allow_unauthenticated:
+            raise ValueError(
+                f"serve_a2a(host={host!r}) would let anything that can reach the port run "
+                "every registered tool. Pass auth_token=..., bind 127.0.0.1, or pass "
+                "allow_unauthenticated=True if a proxy in front authenticates callers."
+            )
+        if allowed_hosts is None and loopback:
+            allowed_hosts = loopback_host_patterns()
+
         try:
             import uvicorn
         except ImportError as e:
@@ -2916,7 +3152,9 @@ class DotFetch:
 
         # Create FastAPI app
         base_url = f"http://{host}:{port}"
-        app = create_a2a_server(self, base_url=base_url)
+        app = create_a2a_server(
+            self, base_url=base_url, auth_token=auth_token, allowed_hosts=allowed_hosts
+        )
 
         # Run server
         uvicorn.run(app, host=host, port=port)

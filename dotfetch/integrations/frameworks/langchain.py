@@ -15,6 +15,11 @@ and LangGraph's ``ToolNode`` all consume. Every call routes through
   ``SecurityPolicy(require_confirmation=[...])`` pattern) pauses the graph with
   LangGraph's ``interrupt()``. Resume with ``Command(resume=True)`` (or
   ``{"approved": True}``) to run it exactly once; anything else rejects it.
+  An approval can name the call it is for,
+  ``{"approved": True, "tool_call_id": request["tool_call_id"]}``, and is then
+  only ever used by that call. Naming it is required when one ``ToolNode`` run
+  holds several gated calls: a bare ``True`` could reach any of them, so it is
+  refused there and the call is not run.
   This needs a LangGraph run with a checkpointer; elsewhere the model is told
   the call needs approval and it is not run.
 - **Run context** -- a dotfetch tool reads the LangGraph run (``context=``,
@@ -190,12 +195,106 @@ def _is_approval(answer: Any) -> bool:
     return isinstance(answer, Mapping) and answer.get("approved") is True
 
 
+def _named_call_ids(answer: Any) -> frozenset[str] | None:
+    """The tool call ids a resume value says it is for, or ``None`` if it names none.
+
+    ``{"approved": ..., "tool_call_id": <id>}``; the id may also be a list of ids.
+    """
+    if not isinstance(answer, Mapping) or "tool_call_id" not in answer:
+        return None
+    named = answer["tool_call_id"]
+    if isinstance(named, str):
+        return frozenset({named})
+    if isinstance(named, (list, tuple, set, frozenset)):
+        return frozenset(item for item in named if isinstance(item, str))
+    return frozenset()  # names something that is not a call id: matches no call
+
+
+def _gated_tool_names(fetcher: DotFetch) -> set[str]:
+    """Every name (bare and framework-facing) of the fetcher's confirmation-gated tools."""
+    from dotfetch.integrations.frameworks.base import _native_tool_names
+
+    definitions = fetcher.list_tools_sync()
+    native = _native_tool_names(definitions)
+    names: set[str] = set()
+    for definition in definitions:
+        if fetcher.requires_confirmation(definition):
+            names.add(definition.name)
+            names.add(native.get(f"{definition.namespace}.{definition.name}", definition.name))
+    return names
+
+
+def _other_pending_calls(configurable: Mapping[str, Any], call_id: str) -> list[str] | None:
+    """Names of the other unanswered tool calls issued alongside ``call_id``.
+
+    Read from the graph's ``messages`` state: the AI message carrying this call,
+    minus the calls that already have a ``ToolMessage``. ``None`` when that
+    cannot be determined (no ``messages`` channel, or the call is not in it).
+    """
+    read = configurable.get("__pregel_read")
+    if read is None:
+        return None
+    try:
+        messages = list(read("messages") or ())
+    except Exception:
+        return None
+    for index in range(len(messages) - 1, -1, -1):
+        calls = getattr(messages[index], "tool_calls", None) or ()
+        if not any(isinstance(c, Mapping) and c.get("id") == call_id for c in calls):
+            continue
+        answered = {getattr(m, "tool_call_id", None) for m in messages[index + 1 :]}
+        return [
+            str(c.get("name"))
+            for c in calls
+            if isinstance(c, Mapping) and c.get("id") != call_id and c.get("id") not in answered
+        ]
+    return None
+
+
+def _bare_approval_is_ambiguous(spec: ToolSpec, config: Mapping[str, Any]) -> bool:
+    """Whether an approval that names no call could have been meant for another call.
+
+    LangGraph hands a node's resume values to its ``interrupt()`` calls in the
+    order they happen to be made. A ``ToolNode`` runs its calls concurrently,
+    so when one run holds several gated calls a bare ``True`` reaches whichever
+    asks first, not necessarily the call the human was shown. Anything that
+    cannot be shown to be unambiguous counts as ambiguous.
+    """
+    call_id = _CALL_ID.get()
+    if call_id is None:
+        # Invoked with plain arguments from the caller's own node: its
+        # interrupts are sequential and LangGraph matches them in order.
+        return False
+    configurable = config.get("configurable") or {}
+    others = _other_pending_calls(configurable, call_id)
+    if others is None:
+        return True
+    fetcher = spec._fetcher
+    try:
+        gated = _gated_tool_names(fetcher)
+        if not any(name in gated or fetcher.requires_confirmation(name) for name in others):
+            return False
+    except Exception:
+        logger.debug("Could not tell which sibling tool calls are gated.", exc_info=True)
+        return True
+    # Several gated calls are pending. ``create_agent`` runs each tool call as
+    # its own task (a ``Send``), and LangGraph then insists on a resume map
+    # keyed by interrupt id, so each value was addressed to one call's
+    # interrupt. In a single task the values are shared, hence ambiguous.
+    triggers = (config.get("metadata") or {}).get("langgraph_triggers") or ()
+    own_task = "__pregel_push" in triggers
+    return not (own_task and configurable.get("__pregel_resume_map"))
+
+
 def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | None:
     """Pause the LangGraph run for a human decision on this call.
 
-    Returns ``True``/``False`` once the run is resumed with a decision, or
-    ``None`` when there is no resumable LangGraph run to pause (no graph, or no
-    checkpointer). Raises LangGraph's ``GraphInterrupt`` to pause the run.
+    Returns ``True``/``False`` once the run is resumed with a decision for this
+    call, or ``None`` when the call has no usable decision and must not run as
+    approved: there is no resumable LangGraph run to pause (no graph, or no
+    checkpointer), the decision names a different ``tool_call_id``, or an
+    approval names no call while several gated calls share the run. Raises
+    LangGraph's ``GraphInterrupt`` to pause the run.
     """
     try:
         from langgraph.config import get_config
@@ -203,9 +302,10 @@ def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | None:
     except ImportError:
         return None
     try:
-        configurable = get_config().get("configurable") or {}
+        config = get_config()
     except RuntimeError:  # not inside a graph run
         return None
+    configurable = config.get("configurable") or {}
     if configurable.get("__pregel_checkpointer") is None:
         # An interrupt could never be resumed, so the model is told instead.
         logger.debug(
@@ -214,16 +314,39 @@ def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | None:
             spec.native_name,
         )
         return None
+    call_id = _CALL_ID.get()
     answer = interrupt(
         {
             "type": "fetcher_approval",
             "tool": spec.native_name,
             "description": spec.description,
             "arguments": dict(arguments),
-            "tool_call_id": _CALL_ID.get(),
+            "tool_call_id": call_id,
         }
     )
-    return _is_approval(answer)
+    named = _named_call_ids(answer)
+    if named is not None:
+        if call_id is None or call_id not in named:
+            logger.warning(
+                "The approval decision LangGraph resumed tool %r (call %r) with names "
+                "another tool call; the call was not run.",
+                spec.native_name,
+                call_id,
+            )
+            return None
+        return _is_approval(answer)
+    if not _is_approval(answer):
+        return False
+    if _bare_approval_is_ambiguous(spec, config):
+        logger.warning(
+            "Tool %r (call %r) was approved without naming the call while other "
+            "confirmation-gated calls were pending, so it was not run. Resume with "
+            '{"approved": True, "tool_call_id": <the interrupt value\'s tool_call_id>}.',
+            spec.native_name,
+            call_id,
+        )
+        return None
+    return True
 
 
 def _needs_approval(spec: ToolSpec) -> bool:

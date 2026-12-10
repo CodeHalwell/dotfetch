@@ -131,6 +131,13 @@ def is_reserved_namespace(namespace: str) -> bool:
     """Whether ``namespace`` holds index bookkeeping, not tools or skills."""
     return namespace in RESERVED_NAMESPACES or namespace.startswith(CHUNK_NAMESPACE)
 
+#: C0 controls other than tab/newline/carriage return, DEL, and the C1 block.
+_CONTROL_CHARACTERS = {
+    code: None
+    for code in (*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), *range(0x7F, 0xA0))
+}
+
+
 class ToolDefinition(BaseModel):
     """
     Universal representation of a tool.
@@ -181,6 +188,22 @@ class ToolDefinition(BaseModel):
     superseded_by: str | None = Field(default=None)
 
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
+
+    @field_validator("description", "extended_description", mode="before")
+    @classmethod
+    def _strip_control_characters(cls, value: Any) -> Any:
+        """Drop NUL and other C0/C1 control characters from description text.
+
+        Descriptions arrive from remote MCP servers and agent cards as well
+        as from local code. A NUL is not whitespace, so it survived every
+        normalisation on the way in -- and PostgreSQL refuses one in a
+        ``TEXT`` column, so a single hostile tool failed the whole pgvector
+        upsert batch and, with it, every later sync. Tab, newline and
+        carriage return are kept; nothing else in that range is prose.
+        """
+        if isinstance(value, str):
+            return value.translate(_CONTROL_CHARACTERS)
+        return value
 
     _reject_newline_identifiers = field_validator("name", "version", "namespace")(
         reject_newlines

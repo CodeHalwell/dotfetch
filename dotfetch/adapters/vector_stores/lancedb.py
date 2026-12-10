@@ -132,8 +132,9 @@ class LanceDBVectorStore(LanceDBToolsMixin, LanceDBMetadataMixin):
         Initialize the LanceDB vector store.
 
         Args:
-            db_path: Path to database directory. If None, uses ~/.dotfetch/lancedb
-                    or current directory's .dotfetch/lancedb
+            db_path: Path to database directory. If None, uses ~/.dotfetch/lancedb.
+                    A database in the working directory is opened only
+                    when this names it
             tools_table: Name of the tools table
             skills_table: Name of the skills table
             dimension: Vector dimension for embeddings
@@ -150,18 +151,29 @@ class LanceDBVectorStore(LanceDBToolsMixin, LanceDBMetadataMixin):
         self._initialized = False
 
     def _resolve_db_path(self, db_path: str | None) -> str:
-        """Resolve database path with zero-config defaults."""
+        """Resolve the database path: the one given, else a per-user default.
+
+        The default is ``~/.dotfetch/lancedb``. It was once
+        ``./.dotfetch/lancedb`` whenever the per-user database did not exist,
+        which meant a database committed to a repository was opened by anyone
+        who ran dotfetch inside a clone of it -- and its tool descriptions
+        handed to their model. A database in the working directory is now
+        opened only when ``db_path`` names it.
+        """
         if db_path:
             return db_path
 
-        # Try current directory first, then user home
         cwd_path = Path.cwd() / self.DEFAULT_DB_PATH
         home_path = Path.home() / self.DEFAULT_DB_PATH
-
-        # Prefer existing database, otherwise use current directory
-        if home_path.exists():
-            return str(home_path)
-        return str(cwd_path)
+        if cwd_path.exists() and cwd_path.resolve() != home_path.resolve():
+            logger.warning(
+                "Found a LanceDB database at %s, which is no longer opened by default; "
+                "using %s. Pass db_path=%r to keep using it.",
+                cwd_path,
+                home_path,
+                self.DEFAULT_DB_PATH,
+            )
+        return str(home_path)
 
     async def initialize(self) -> None:
         """

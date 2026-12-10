@@ -143,7 +143,7 @@ async def demo_a2a_server():
         await fetcher.sync()
 
         print("To start the A2A server, use:")
-        print("\n  fetcher.serve_a2a(host='0.0.0.0', port=8080)")
+        print("\n  fetcher.serve_a2a(port=8080)  # loopback; pass auth_token=... for any other bind")
         print("\nThe server will expose:")
         print("  - Agent Card: http://localhost:8080/.well-known/agent.json")
         print("  - Task endpoint: http://localhost:8080/tasks/send")
@@ -152,7 +152,7 @@ async def demo_a2a_server():
         print("  - tool_execution: Execute tools with retries and circuit breakers")
 
         # Uncomment to actually run the server:
-        # fetcher.serve_a2a(host="0.0.0.0", port=8080)
+        # fetcher.serve_a2a(port=8080)
     finally:
         await fetcher.close()
 

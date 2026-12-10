@@ -8,7 +8,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from dotfetch.schema.base import (
     MCPTransport,
@@ -350,6 +357,15 @@ class A2AAgentConfig(BaseModel):
     name: str
     url: str
     namespace: str = "default"
+    headers: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Extra HTTP headers sent to the agent (``Authorization: Bearer ...`` "
+            "for an agent that requires a token). Kept out of repr(), and never "
+            "copied into tool metadata or the vector store."
+        ),
+        repr=False,
+    )
 
     model_config = ConfigDict(validate_assignment=True)
 
@@ -434,5 +450,13 @@ class DotFetchConfig(BaseModel):
 
         try:
             return cls(**data)
+        except ValidationError as e:
+            # Not ``str(e)``: pydantic quotes the offending input, and for a
+            # mistyped ``api_key`` or header that input is the secret.
+            problems = "; ".join(
+                f"{'.'.join(str(part) for part in error['loc']) or '<root>'}: {error['msg']}"
+                for error in e.errors(include_input=False, include_url=False, include_context=False)
+            )
+            raise ValueError(f"Invalid configuration in {path}: {problems}") from None
         except Exception as e:
-            raise ValueError(f"Invalid configuration in {path}: {e}") from e
+            raise ValueError(f"Invalid configuration in {path}: {type(e).__name__}") from e

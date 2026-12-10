@@ -222,6 +222,9 @@ class TestSkillsClient:
         # The formatting/concurrency logic now lives in the facade; bind the
         # real method to the mock so this still exercises the whole path.
         fetcher.execute_tool_calls = partial(DotFetch.execute_tool_calls, fetcher)
+        # ...and its name-scoping step, which a bare mock would answer with a mock.
+        fetcher._scope_tool_call = partial(DotFetch._scope_tool_call, fetcher)
+        fetcher._registry = MagicMock(get_tool=MagicMock(return_value=None))
 
         client = SkillsClient(api_key="test-key", fetcher=fetcher)
 
@@ -252,6 +255,9 @@ class TestSkillsClient:
         # The formatting/concurrency logic now lives in the facade; bind the
         # real method to the mock so this still exercises the whole path.
         fetcher.execute_tool_calls = partial(DotFetch.execute_tool_calls, fetcher)
+        # ...and its name-scoping step, which a bare mock would answer with a mock.
+        fetcher._scope_tool_call = partial(DotFetch._scope_tool_call, fetcher)
+        fetcher._registry = MagicMock(get_tool=MagicMock(return_value=None))
 
         client = SkillsClient(api_key="test-key", fetcher=fetcher)
 
@@ -280,6 +286,9 @@ class TestSkillsClient:
         # The formatting/concurrency logic now lives in the facade; bind the
         # real method to the mock so this still exercises the whole path.
         fetcher.execute_tool_calls = partial(DotFetch.execute_tool_calls, fetcher)
+        # ...and its name-scoping step, which a bare mock would answer with a mock.
+        fetcher._scope_tool_call = partial(DotFetch._scope_tool_call, fetcher)
+        fetcher._registry = MagicMock(get_tool=MagicMock(return_value=None))
 
         client = SkillsClient(api_key="test-key", fetcher=fetcher)
 

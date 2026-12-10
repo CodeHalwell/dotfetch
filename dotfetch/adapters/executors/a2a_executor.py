@@ -32,6 +32,26 @@ class A2AExecutor:
     def __init__(self) -> None:
         """Initialize A2A executor."""
         self._clients: dict[str, Any] = {}
+        # Configs handed over by ``add_a2a_agent``, by client key. A tool's
+        # metadata names the agent and its URL but deliberately carries no
+        # credentials (it is written to the vector store), so the headers an
+        # authenticated agent needs have to reach the client this way.
+        self._configs: dict[str, Any] = {}
+
+    @staticmethod
+    def _client_key(namespace: str, agent_name: str, url: str) -> str:
+        return f"{namespace}.{agent_name}@{url.rstrip('/')}"
+
+    def register_config(self, config: Any) -> None:
+        """Remember an agent's config so its clients are built with its headers.
+
+        Re-registering an agent drops the client built from the old config,
+        so rotated credentials take effect on the next call.
+        """
+        key = self._client_key(config.namespace, config.name, config.url)
+        if self._configs.get(key) != config:
+            self._configs[key] = config
+            self._clients.pop(key, None)
 
     async def close(self) -> None:
         """Close all cached A2A clients and their persistent connections."""
@@ -76,11 +96,11 @@ class A2AExecutor:
         url = tool.metadata.get("a2a_url")
         if not url:
             raise ValueError(f"Tool {tool.name} missing a2a_url metadata")
-        client_key = f"{tool.namespace}.{agent_name}@{url}"
+        client_key = self._client_key(tool.namespace, agent_name, url)
 
         # Return cached client or create new one
         if client_key not in self._clients:
-            config = A2AAgentConfig(
+            config = self._configs.get(client_key) or A2AAgentConfig(
                 name=agent_name,
                 url=url,
                 namespace=tool.namespace,

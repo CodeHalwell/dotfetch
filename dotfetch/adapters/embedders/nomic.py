@@ -39,7 +39,9 @@ class NomicEmbedder(SentenceTransformersEmbedder):
     # Recommended Matryoshka dimensions for efficient truncation
     MATRYOSHKA_DIMS = [768, 512, 256, 128, 64]
 
-    _model_kwargs = {"trust_remote_code": True}
+    #: Hugging Face organisation whose models load with ``trust_remote_code``
+    #: unless told otherwise. Nomic's embedding models ship custom model code.
+    TRUSTED_ORGANISATION = "nomic-ai/"
 
     def __init__(
         self,
@@ -47,6 +49,9 @@ class NomicEmbedder(SentenceTransformersEmbedder):
         dimension: int | None = None,
         task_type: str = "search_document",
         device: str | None = None,
+        *,
+        trust_remote_code: bool | None = None,
+        revision: str | None = None,
     ) -> None:
         """
         Args:
@@ -55,6 +60,14 @@ class NomicEmbedder(SentenceTransformersEmbedder):
             task_type: Task type for prefix ('search_document', 'search_query',
                 'clustering', 'classification')
             device: Device to run model on ('cpu', 'cuda', etc). Auto-detected if None.
+            trust_remote_code: Whether to run the Python code a model
+                repository ships. ``None`` (the default) allows it for
+                ``nomic-ai/`` models, which need it, and for nothing else:
+                loading another repository's code is a decision to make
+                explicitly, by passing ``True``.
+            revision: Commit, tag or branch of the model repository to load.
+                Pin a commit to stop the code that runs from changing under
+                you.
 
         Raises:
             ValueError: If dimension is invalid or task_type is unsupported.
@@ -76,12 +89,24 @@ class NomicEmbedder(SentenceTransformersEmbedder):
             )
 
         super().__init__(model=model, dimension=dim, device=device)
+        if trust_remote_code is None:
+            trust_remote_code = model.startswith(self.TRUSTED_ORGANISATION)
+        self._model_kwargs = {"trust_remote_code": trust_remote_code}
+        if revision is not None:
+            self._model_kwargs["revision"] = revision
         self._task_type = task_type
         self._task_prefix = self.TASK_PREFIXES[task_type]
 
     def get_embedder_id(self) -> str:
-        """Model, dimension and task type: a change to any of them invalidates stored vectors."""
-        return f"{self._model_name}:{self._configured_dimension}:{self._task_type}"
+        """Model, dimension, task type and pinned revision.
+
+        A change to any of them invalidates stored vectors. The revision is
+        appended only when one is set, so ids from before ``revision`` existed
+        are unchanged.
+        """
+        base = f"{self._model_name}:{self._configured_dimension}:{self._task_type}"
+        revision = self._model_kwargs.get("revision")
+        return f"{base}@{revision}" if revision else base
 
     async def embed_batch(
         self,

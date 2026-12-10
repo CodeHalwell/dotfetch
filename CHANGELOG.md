@@ -7,6 +7,133 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+Fixes from a security audit of 0.27.0. Three change defaults; they are listed
+first.
+
+**Changed defaults.**
+
+- `serve_a2a()` now binds `127.0.0.1`, not `0.0.0.0`. The A2A server runs any
+  registered tool by name and had no authentication, so the old default let
+  anything that could reach the port run your tools. Binding another interface
+  now raises `ValueError` unless you pass `auth_token="..."` (required as
+  `Authorization: Bearer ...` on `POST /tasks/send`) or
+  `allow_unauthenticated=True` for a server behind an authenticating proxy.
+  `create_a2a_server()` takes `auth_token` and `allowed_hosts` too. The server
+  also refuses request bodies that are not `application/json`, and, when
+  `allowed_hosts` is set (the default on loopback), requests for another `Host`
+  or from another `Origin`. To call an agent that requires a token, use the new
+  `A2AAgentConfig(headers={"Authorization": "Bearer ..."})`; the headers are
+  kept out of `repr()`, tool metadata and the vector store.
+- `serve_mcp("http")` and `serve_mcp("sse")` on a loopback host now accept only
+  loopback `Host` and `Origin` headers. Previously the MCP SDK's DNS-rebinding
+  protection was off unless you passed `allowed_hosts`, so a web page could
+  reach a local server. A client connecting by another hostname needs that
+  name in `allowed_hosts`; the `serve-mcp` command gains `--allowed-host` and
+  `--allowed-origin` for this. Other binds are unchanged but now log a warning,
+  as these transports have no authentication.
+- `execute_tool_calls()` refuses a tool call addressed as `namespace.name`.
+  Provider schemas only carry the bare name, so a model sending a qualified
+  one was reaching for a tool it had not been shown, and it ran. Pass the new
+  `tools=` (what you offered the model, in any dialect) to refuse every call
+  outside it, or `namespaces=` to resolve bare names in those namespaces only.
+  `tools=` is recommended for every loop.
+  Where one name is registered in several namespaces, a bare call is pinned
+  to the namespace of the `ToolDefinition` you offered; if you offered
+  provider schemas, which carry no namespace, it is refused unless
+  `namespaces=` says which was meant.
+
+**Fixed.**
+
+- `SecurityPolicy(allowed_domains=...)` could be bypassed. The policy decoded a
+  URL before parsing it, so `http://allowed.example%2F@evil.example/` was
+  judged by `allowed.example` while httpx, requests, urllib3 and urllib all
+  connect to `evil.example`. Every way a client could read the URL is now
+  checked and all resulting hosts must be allowed. URLs in dictionary keys,
+  `bytes` values and sets are scanned as well, and allow-list entries match
+  case-insensitively.
+- Capabilities were not enforced anywhere. `SecurityPolicy` gains
+  `allowed_capabilities`: when set, the executor refuses a tool declaring a
+  capability outside it and retrieval leaves such tools out. The default,
+  `None`, restricts nothing. `ConversationContext.user_capabilities` is now
+  honoured by retrieval, and an empty list means "none" rather than "all"
+  (`ConversationContextManager(user_capabilities=[])` used to widen it).
+- A JSON Schema `pattern` or `patternProperties` regex that backtracks
+  exponentially, such as `^(a+)+$`, stalled the event loop during argument
+  validation, outside the call timeout. A remote MCP server could supply one.
+  Such patterns are now reported and not enforced, the same treatment as a
+  pattern Python cannot compile, and a value longer than 10,000 characters is
+  refused rather than matched. Delimited repeats like `^([a-z0-9]+-)*[a-z0-9]+$`
+  are unaffected.
+- A NUL or other control character in a tool description (from a remote MCP
+  server or agent card) reached the vector store, where PostgreSQL rejects it
+  and every later sync failed. `ToolDefinition` now strips control characters
+  other than tab and newline from `description` and `extended_description`.
+
+**Repository.**
+
+- Every GitHub Action is pinned to a commit and kept current by Dependabot.
+  The Qodana job no longer holds `contents: write`.
+- The publish workflow refuses to send a commit to PyPI that `main` does not
+  contain, for release-triggered and manual runs.
+- `uv.lock` picks up fixed releases of 28 packages with published advisories
+  (aiohttp, authlib, cryptography, pillow, pypdf, nltk, torch, transformers,
+  sentence-transformers and others), and `mcp` 1.30.0 through a uv override.
+  The `mcp` floor in the extras could not be raised: `crewai` and `google-adk`
+  together pin 1.28.1, and the releases of both that accept 1.30 need Python
+  3.11. So `pip install dotfetch[all]` still resolves 1.28.1, and dotfetch
+  now logs a warning when it runs on an `mcp` SDK older than 1.30.0 / 2.2.0.
+- The docs site moves to Astro 7 (the only release line with the fix for a
+  critical advisory), which needs Node 22. `npm run dev` and `npm run preview`
+  bind localhost; `dev:host` and `preview:host` expose them.
+- New: `SECURITY.md`, a CodeQL workflow, and an `author_association` filter on
+  the `@claude` workflow.
+
+**Also fixed (lower severity).**
+
+- `LanceDBVectorStore()` with no `db_path` always uses `~/.dotfetch/lancedb`.
+  It used to open `./.dotfetch/lancedb` when the per-user database did not
+  exist, so a database committed to a repository was served to the model of
+  anyone who ran dotfetch in a clone. If you relied on a database in the
+  working directory, pass `db_path=".dotfetch/lancedb"`; a warning says so
+  when one is found.
+- A schema pattern with overlapping repeats, such as `^\w*\w*\w*x$`, is
+  polynomial, not exponential, and at the 10,000-character cap took hours.
+  The cap is now set per pattern from how its repeats overlap: unchanged for
+  patterns that scan once, a few hundred characters for cubic ones.
+- `Skill` names may not contain `.`. Skills are stored as `namespace.name`, so
+  `("acme", "prod.deploy")` overwrote `("acme.prod", "deploy")`.
+- `DotFetchConfig.from_yaml()` errors no longer quote the offending value,
+  which for a mistyped `api_key` was the key.
+- `CachedEmbedder` creates its file and directory readable by the owner only,
+  and keeps at most `max_cached_queries` (default 10,000) query embeddings
+  where it used to keep every query ever made. Query vectors cached by an
+  earlier release are not read and can be removed by deleting the file.
+- `NomicEmbedder` loads a model repository's own code (`trust_remote_code`)
+  only for `nomic-ai/` models unless you pass `trust_remote_code=True`, and
+  takes `revision=` to pin what is loaded.
+- `execute_tool_calls()` answers a call whose tool name is malformed with an
+  error for that call, where it used to raise and lose the whole batch.
+- Framework approval flows are bound to the call they approve. CrewAI: an
+  approval is tied to the tool and its arguments, used once, and cleared after
+  the call, so it cannot carry over to a later call with other arguments.
+  LangGraph: a resume value can name its call with
+  `{"approved": True, "tool_call_id": ...}`, and a bare `True` is refused when
+  several gated calls are pending in one `ToolNode` step, where it could
+  approve the wrong one. A single pending call resumes with `True` as before.
+- Agent Framework: tools gated by a `SecurityPolicy(require_confirmation=...)`
+  pattern, not only by `requires_confirmation=True`, now raise an approval
+  request. They used to fail with "confirmation required" and could never be
+  approved, so runs that call `delete_*`, `payment_*`, `drop_*` or `refund_*`
+  tools under the default policy now pause for approval.
+- Descriptions from MCP servers and A2A agents that contain script or template
+  syntax are reported with a warning at discovery.
+- The demo tools under `examples/project_demo` that delete, write or execute
+  are registered with `requires_confirmation=True`, and `solve_equation`
+  accepts arithmetic only.
+
+
 **Fixed.** Printing or logging an `EmbedderConfig`, `VectorStoreConfig` or
 `LLMConfig` (or a `DotFetchConfig` holding one), for instance in an f-string, a
 log line or a traceback, showed its `api_key` in full. The key is now kept out

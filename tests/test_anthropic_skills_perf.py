@@ -27,6 +27,9 @@ async def test_execute_tool_calls_performance():
     # spec'd mock would otherwise stub out; bind the real method so this
     # still measures actual fan-out.
     fetcher.execute_tool_calls = partial(DotFetch.execute_tool_calls, fetcher)
+    # ...and its name-scoping step, which a bare mock would answer with a mock.
+    fetcher._scope_tool_call = partial(DotFetch._scope_tool_call, fetcher)
+    fetcher._registry = MagicMock(get_tool=MagicMock(return_value=None))
 
     client = SkillsClient(api_key="test-key", fetcher=fetcher)
 

@@ -44,7 +44,13 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool
 
+from dotfetch.schema.mcp import warn_if_mcp_sdk_vulnerable
 from dotfetch.schema.query import ConversationContext, ToolQuery
+from dotfetch.servers.guard import (
+    is_loopback_host,
+    loopback_host_patterns,
+    loopback_origin_patterns,
+)
 from dotfetch.utils.render import _is_mcp_result, render_result
 
 if TYPE_CHECKING:
@@ -390,6 +396,38 @@ def _security_settings(
         allowed_hosts=list(allowed_hosts or []),
         allowed_origins=list(allowed_origins or []),
     )
+
+
+def _guard_for_bind(
+    host: str,
+    allowed_hosts: Sequence[str] | None,
+    allowed_origins: Sequence[str] | None,
+) -> tuple[Sequence[str] | None, Sequence[str] | None]:
+    """Fill in Host/Origin allow-lists for a server bound to ``host``.
+
+    A loopback bind is not a boundary against the browser on the same
+    machine: a page can point a hostname it controls at ``127.0.0.1`` (DNS
+    rebinding) and then talk to this server same-origin. The SDK's check
+    stops that, but is off unless a list is supplied -- so for a loopback
+    bind the loopback names are supplied here. An explicit list from the
+    caller is used as given.
+
+    A wider bind has no safe default (the legitimate hostnames are the
+    deployment's own), so it is left unprotected with a warning.
+    """
+    warn_if_mcp_sdk_vulnerable()
+    if allowed_hosts or allowed_origins:
+        return allowed_hosts, allowed_origins
+    if is_loopback_host(host):
+        return loopback_host_patterns(), loopback_origin_patterns()
+    logger.warning(
+        "MCP server is binding %s with no allowed_hosts/allowed_origins: it has no "
+        "authentication and no Host/Origin validation, so anything that can reach "
+        "the port can run every registered tool. Pass allowed_hosts=[...] and put "
+        "it behind an authenticating proxy.",
+        host,
+    )
+    return allowed_hosts, allowed_origins
 
 
 class MCPServer:
@@ -866,6 +904,10 @@ class MCPServer:
                 ``allowed_origins``) enables the SDK's DNS-rebinding
                 protection.
             allowed_origins: ``Origin`` header values to accept.
+
+        Unlike :meth:`run_http`, nothing is defaulted here: a mounted app
+        does not know what it is bound to. Pass ``allowed_hosts`` yourself,
+        and put authentication in the host application -- this app has none.
         """
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
         from starlette.applications import Starlette
@@ -963,7 +1005,12 @@ class MCPServer:
             json_response, stateless, allowed_hosts, allowed_origins: see
                 :meth:`streamable_http_app`.
             log_level: uvicorn log level.
+
+        On a loopback ``host`` with neither list given, Host and Origin are
+        restricted to the loopback names (DNS-rebinding protection). Any
+        other bind needs ``allowed_hosts`` from the caller.
         """
+        allowed_hosts, allowed_origins = _guard_for_bind(host, allowed_hosts, allowed_origins)
         app = self.streamable_http_app(
             path,
             json_response=json_response,
@@ -994,7 +1041,11 @@ class MCPServer:
             messages_path: Path clients POST messages to
             allowed_hosts, allowed_origins: see :meth:`streamable_http_app`
             log_level: uvicorn log level
+
+        The loopback default for ``allowed_hosts`` / ``allowed_origins``
+        described on :meth:`run_http` applies here too.
         """
+        allowed_hosts, allowed_origins = _guard_for_bind(host, allowed_hosts, allowed_origins)
         app = self.sse_app(
             sse_path,
             messages_path,

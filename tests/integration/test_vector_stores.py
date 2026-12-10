@@ -45,7 +45,7 @@ async def test_qdrant_basic_flow(qdrant_url: str) -> None:
         collection_name="test_integration",
         dimension=128,
     )
-    embedder = SimpleEmbedder()
+    embedder = SimpleEmbedder(dimension=128)
 
     await store.initialize()
 
@@ -87,7 +87,7 @@ async def test_pgvector_basic_flow(pgvector_url: str) -> None:
         table_name="test_integration",
         dimension=128,
     )
-    embedder = SimpleEmbedder()
+    embedder = SimpleEmbedder(dimension=128)
 
     await store.initialize()
 
@@ -155,7 +155,7 @@ async def test_qdrant_fingerprint_keys_align_with_sync_manager(qdrant_url: str) 
         collection_name="test_fingerprint_keys",
         dimension=128,
     )
-    embedder = SimpleEmbedder()
+    embedder = SimpleEmbedder(dimension=128)
     await store.initialize()
 
     tools = _make_tools(3)
@@ -181,7 +181,7 @@ async def test_pgvector_fingerprint_keys_align_with_sync_manager(pgvector_url: s
         table_name="test_fingerprint_keys",
         dimension=128,
     )
-    embedder = SimpleEmbedder()
+    embedder = SimpleEmbedder(dimension=128)
     await store.initialize()
 
     tools = _make_tools(3)
@@ -207,7 +207,7 @@ async def test_qdrant_quantized_search(qdrant_url: str) -> None:
         dimension=128,
         quantization="scalar",
     )
-    embedder = SimpleEmbedder()
+    embedder = SimpleEmbedder(dimension=128)
     await store.initialize()
 
     tools = _make_tools(5)
@@ -245,7 +245,7 @@ async def test_qdrant_binary_quantized_search(qdrant_url: str) -> None:
         dimension=128,
         quantization="binary",
     )
-    embedder = SimpleEmbedder()
+    embedder = SimpleEmbedder(dimension=128)
     await store.initialize()
 
     tools = _make_tools(5)
