@@ -177,6 +177,27 @@ def _offered_tool_names(tools: Sequence[Any]) -> set[str]:
     return names
 
 
+def _offered_namespaces(tools: Sequence[Any]) -> dict[str, list[str]]:
+    """Which namespaces each offered bare name was offered from, where known.
+
+    Only ``ToolDefinition`` and ``ScoredTool`` objects say. A provider schema
+    carries the bare name alone, so a name offered that way is absent here.
+    """
+    offered: dict[str, list[str]] = {}
+    for item in tools:
+        if isinstance(item, (str, dict)):
+            continue
+        inner = getattr(item, "tool", None)
+        target = inner if inner is not None else item
+        name = getattr(target, "name", None)
+        namespace = getattr(target, "namespace", None)
+        if isinstance(name, str) and isinstance(namespace, str):
+            known = offered.setdefault(name, [])
+            if namespace not in known:
+                known.append(namespace)
+    return offered
+
+
 class DotFetch:
     """
     Main facade for dotfetch.
@@ -2108,10 +2129,11 @@ class DotFetch:
         await self._ensure_initialized()
         await self.ensure_synced()
         offered = _offered_tool_names(tools) if tools is not None else None
+        offered_from = _offered_namespaces(tools) if tools is not None else None
         scoped: list[tuple[ToolCall | None, str | None]] = [
             (None, "Invalid tool call: the tool name is not a valid tool name.")
             if call is None
-            else self._scope_tool_call(call, offered, namespaces)
+            else self._scope_tool_call(call, offered, namespaces, offered_from)
             for call in calls
         ]
 
@@ -2141,12 +2163,19 @@ class DotFetch:
         call: ToolCall,
         offered: set[str] | None,
         namespaces: Sequence[str] | None,
+        offered_from: dict[str, list[str]] | None = None,
     ) -> tuple[ToolCall, str | None]:
         """Pin a model-issued call to what it may reach, or say why it may not.
 
         Returns the call (namespace pinned where that is known) and a refusal
         message, ``None`` when the call may run. A name that resolves to
         nothing is passed through: the executor reports "not found" for it.
+
+        A bare name is not enough when the same name is registered in several
+        namespaces: left to the executor it resolves to the default namespace,
+        which need not be the tool that was offered. So it is pinned to the
+        namespace the offered definition came from, or to ``namespaces``, and
+        refused when neither says which tool was meant.
         """
         name = call.tool_name
         qualified = "." in name
@@ -2154,12 +2183,24 @@ class DotFetch:
             return call, (
                 f"Tool '{name}' was not among the tools offered for this turn; it was not run."
             )
+        known = (offered_from or {}).get(name, []) if not qualified else []
+        if namespaces is None and offered is not None and not qualified:
+            for namespace in known:
+                if self._registry.get_tool(name, namespace) is not None:
+                    return call.model_copy(update={"namespace": namespace}), None
+            if not known and len(self._registry.namespaces_for_name(name)) > 1:
+                return call, (
+                    f"Tool '{name}' is registered in more than one namespace and the offered "
+                    "tools do not say which was meant; it was not run. Pass namespaces= to "
+                    "execute_tool_calls, or offer ToolDefinition objects."
+                )
         if namespaces is not None:
             if qualified:
                 namespace, _, bare = name.rpartition(".")
                 candidates = [namespace] if namespace in namespaces else []
             else:
-                bare, candidates = name, list(namespaces)
+                bare = name
+                candidates = [ns for ns in namespaces if not known or ns in known]
             for namespace in candidates:
                 if self._registry.get_tool(bare, namespace) is not None:
                     return call.model_copy(update={"tool_name": bare, "namespace": namespace}), None

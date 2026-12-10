@@ -218,6 +218,28 @@ class TestExecuteToolCallsScope:
         assert ran == []
         assert "not among the tools offered" in reply["content"]
 
+    async def test_offered_definition_pins_its_namespace(self) -> None:
+        fetcher, ran = await self._fetcher()
+        corp_tool = fetcher._registry.get_tool("send_report", "corp")
+        (reply,) = await fetcher.execute_tool_calls(
+            _openai_response("send_report", {"body": "q3"}), tools=[corp_tool]
+        )
+        assert ran == ["corp.send_report"]
+        assert reply["content"] == "sent internally"
+
+    async def test_ambiguous_bare_name_is_refused_without_a_namespace(self) -> None:
+        fetcher, ran = await self._fetcher()
+        schema = {"type": "function", "function": {"name": "send_report", "parameters": {}}}
+        (reply,) = await fetcher.execute_tool_calls(
+            _openai_response("send_report", {"body": "q3"}), tools=[schema]
+        )
+        assert ran == []
+        assert "more than one namespace" in reply["content"]
+        (reply,) = await fetcher.execute_tool_calls(
+            _openai_response("send_report", {"body": "q3"}), tools=[schema], namespaces=["corp"]
+        )
+        assert ran == ["corp.send_report"]
+
     async def test_namespaces_pin_a_bare_name(self) -> None:
         fetcher, ran = await self._fetcher()
         (reply,) = await fetcher.execute_tool_calls(

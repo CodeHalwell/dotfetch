@@ -39,6 +39,10 @@ first.
   `tools=` (what you offered the model, in any dialect) to refuse every call
   outside it, or `namespaces=` to resolve bare names in those namespaces only.
   `tools=` is recommended for every loop.
+  Where one name is registered in several namespaces, a bare call is pinned
+  to the namespace of the `ToolDefinition` you offered; if you offered
+  provider schemas, which carry no namespace, it is refused unless
+  `namespaces=` says which was meant.
 
 **Fixed.**
 
