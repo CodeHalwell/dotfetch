@@ -2188,7 +2188,15 @@ class DotFetch:
             for namespace in known:
                 if self._registry.get_tool(name, namespace) is not None:
                     return call.model_copy(update={"namespace": namespace}), None
-            if not known and len(self._registry.namespaces_for_name(name)) > 1:
+            if known:
+                # Offered from a namespace that no longer has it. Left
+                # unpinned, the executor would fall back to a same-named tool
+                # elsewhere -- one that was never offered.
+                return call, (
+                    f"Tool '{name}' is no longer registered in the namespace it was "
+                    "offered from; it was not run."
+                )
+            if len(self._registry.namespaces_for_name(name)) > 1:
                 return call, (
                     f"Tool '{name}' is registered in more than one namespace and the offered "
                     "tools do not say which was meant; it was not run. Pass namespaces= to "

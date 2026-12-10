@@ -227,6 +227,16 @@ class TestExecuteToolCallsScope:
         assert ran == ["corp.send_report"]
         assert reply["content"] == "sent internally"
 
+    async def test_offered_tool_deleted_before_the_call_is_not_replaced(self) -> None:
+        fetcher, ran = await self._fetcher()
+        corp_tool = fetcher._registry.get_tool("send_report", "corp")
+        await fetcher.delete_tool("send_report", namespace="corp")
+        (reply,) = await fetcher.execute_tool_calls(
+            _openai_response("send_report", {"body": "q3"}), tools=[corp_tool]
+        )
+        assert ran == []
+        assert "no longer registered" in reply["content"]
+
     async def test_ambiguous_bare_name_is_refused_without_a_namespace(self) -> None:
         fetcher, ran = await self._fetcher()
         schema = {"type": "function", "function": {"name": "send_report", "parameters": {}}}
