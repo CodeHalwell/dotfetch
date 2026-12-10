@@ -121,18 +121,49 @@ def _may_match(item: Any, code: int) -> bool:
     return hit != negate
 
 
+def _delimiter_codes(item: Any) -> list[int] | None:
+    """The characters a mandatory single-character item can match, if few.
+
+    A literal, or a class made only of literals and ranges (``[;,:]``,
+    ``[a-f]``). ``None`` for anything else -- a negated class, a category
+    like ``\\s`` -- whose members cannot be listed.
+    """
+    op, arg = item
+    name = str(op)
+    if name == "LITERAL":
+        return [arg]
+    if name != "IN":
+        return None
+    codes: list[int] = []
+    for member_op, member_arg in arg:
+        member = str(member_op)
+        if member == "LITERAL":
+            codes.append(member_arg)
+        elif member == "RANGE":
+            low, high = member_arg
+            if high - low > 255:
+                return None
+            codes.extend(range(low, high + 1))
+        else:
+            return None
+        if len(codes) > 512:
+            return None
+    return codes or None
+
+
 def _delimited(body: Any) -> bool:
-    """Whether every repeat in ``body`` is fenced off by a mandatory literal.
+    """Whether every repeat in ``body`` is fenced off by a mandatory delimiter.
 
     ``([a-z0-9]+-)*`` nests a repeat in a repeat, yet cannot backtrack
     exponentially: each pass must consume a ``-``, which the inner repeat
     cannot, so there is only one way to split the input. That shape -- slugs,
     dotted versions, comma lists -- is far too common in real schemas to
     refuse. It holds when the body is a plain sequence with a required
-    literal that none of its single-item repeats can match.
+    literal, or small character class such as ``[;,:]``, none of whose
+    characters its single-item repeats can match.
     """
-    literals = [arg for op, arg in body if str(op) == "LITERAL"]
-    if not literals:
+    delimiters = [codes for item in body if (codes := _delimiter_codes(item)) is not None]
+    if not delimiters:
         return False
     for op, arg in body:
         name = str(op)
@@ -142,7 +173,9 @@ def _delimited(body: Any) -> bool:
             inner = arg[2]
             if len(inner) != 1 or str(inner[0][0]) not in ("LITERAL", "NOT_LITERAL", "IN"):
                 return False
-            if not any(not _may_match(inner[0], literal) for literal in literals):
+            if not any(
+                not any(_may_match(inner[0], code) for code in codes) for codes in delimiters
+            ):
                 return False
             continue
         if name in ("IN", "NOT_LITERAL", "AT"):

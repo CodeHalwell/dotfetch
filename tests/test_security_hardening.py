@@ -19,6 +19,7 @@ from dotfetch.core.security import PermissionDeniedError, SecurityPolicy
 from dotfetch.schema.base import (
     PATTERN_INPUT_MAX,
     UnsafePatternError,
+    check_json_constraints,
     compile_schema_pattern,
     pattern_input_limit,
 )
@@ -624,6 +625,29 @@ def test_host_allowed_patterns() -> None:
     assert not host_allowed(None, ["localhost:*"])
     assert is_loopback_host("127.0.0.1") and is_loopback_host("[::1]") and is_loopback_host("localhost")
     assert not is_loopback_host("0.0.0.0") and not is_loopback_host("10.0.0.5")
+
+
+class TestDelimitedPatternsStayEnforced:
+    """A repeat fenced by a separator the inner repeat cannot match is safe, so it is enforced."""
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [r"^(?:[0-9]+[;,:])+[0-9]+$", r"^([a-z]+[_-])*[a-z]+$", r"^(\d+\.)+\d+$"],
+    )
+    def test_class_delimited_repeat_is_accepted(self, pattern: str) -> None:
+        assert compile_schema_pattern(pattern).pattern == pattern
+
+    @pytest.mark.parametrize(
+        "pattern", [r"([0-9]+[0-9;])+x", r"(\w+[a-z])+$", r"([a-z]+[^0-9])+$"]
+    )
+    def test_overlapping_delimiter_is_still_refused(self, pattern: str) -> None:
+        with pytest.raises(UnsafePatternError):
+            compile_schema_pattern(pattern)
+
+    def test_constraint_is_enforced_not_dropped(self) -> None:
+        schema = {"type": "string", "pattern": r"^(?:[0-9]+[;,:])+[0-9]+$"}
+        assert check_json_constraints("1;2,3", schema, "ids") is None
+        assert check_json_constraints("invalid", schema, "ids") is not None
 
 
 class TestPolynomialPatterns:
