@@ -191,3 +191,29 @@ async def test_initialize_is_idempotent_and_safe_to_run_concurrently(pgvector_ur
     finally:
         for store in stores:
             await store.close()
+
+
+async def test_a_table_named_like_ivfflat_keeps_its_hnsw_index(pgvector_url: str) -> None:
+    """The index is not rebuilt on every start because "ivfflat" is in the table name."""
+    import asyncpg
+
+    from dotfetch.adapters.vector_stores.remote import PGVectorStore
+
+    table = "tools_ivfflat"
+    store = await _fresh_store(pgvector_url, table)
+    await store.initialize()
+    await store.close()
+
+    async def index_oid() -> int:
+        conn = await asyncpg.connect(pgvector_url)
+        try:
+            return await conn.fetchval("SELECT to_regclass($1)::oid", f"{table}_embedding_idx")
+        finally:
+            await conn.close()
+
+    before = await index_oid()
+    again = PGVectorStore(url=pgvector_url, table_name=table, dimension=DIMENSION)
+    await again.initialize()
+    await again.close()
+    assert await index_oid() == before
+    assert await _index_method(pgvector_url, table) == "hnsw"

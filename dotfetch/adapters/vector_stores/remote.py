@@ -1157,19 +1157,22 @@ class PGVectorStore:
         index_name = _pg_identifier(f"{self._table_name}_embedding_idx")
         # Look the index up through the table it belongs to, so it is found in
         # whichever schema the search_path resolved the table to.
+        # Compare the access method itself: the index definition text also
+        # holds the table and schema names, which may contain "ivfflat".
         row = await conn.fetchrow(
-            "SELECT pg_get_indexdef(i.indexrelid) AS indexdef, n.nspname AS schema "
+            "SELECT am.amname AS method, n.nspname AS schema "
             "FROM pg_index i "
             "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_am am ON am.oid = c.relam "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE i.indrelid = to_regclass($1) AND c.relname = $2",
             f'"{self._table_name}"',
             index_name,
         )
-        indexdef = row["indexdef"] if row is not None else None
+        method = row["method"] if row is not None else None
         self._iterative_scan = parsed >= (0, 8, 0)
         can_build_hnsw = parsed >= (0, 5, 0) and self._dimension <= _HNSW_MAX_DIMENSIONS
-        if indexdef is not None and "ivfflat" in indexdef.lower():
+        if method == "ivfflat":
             if can_build_hnsw:
                 logger.info(
                     "Replacing the IVFFlat index on %s with HNSW (IVFFlat built on an "
@@ -1188,11 +1191,11 @@ class PGVectorStore:
                 )
             schema = row["schema"].replace('"', '""')
             await conn.execute(f'DROP INDEX IF EXISTS "{schema}"."{index_name}"')
-            indexdef = None
+            method = None
 
         if not can_build_hnsw:
             self._hnsw = False
-            if indexdef is None:
+            if method is None:
                 logger.info(
                     "No vector index on %s (pgvector %s, %d dimensions); searches are exact",
                     self._table_name,

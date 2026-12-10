@@ -19,9 +19,9 @@ from dotfetch.adapters.vector_stores.remote import (
 class _FakeConn:
     """Answers the two lookups ``_ensure_vector_index`` makes and records SQL."""
 
-    def __init__(self, version: str | None, indexdef: str | None = None) -> None:
+    def __init__(self, version: str | None, method: str | None = None) -> None:
         self.version = version
-        self.indexdef = indexdef
+        self.method = method
         self.executed: list[str] = []
 
     async def fetchval(self, query: str, *args: Any) -> Any:
@@ -30,9 +30,10 @@ class _FakeConn:
 
     async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
         assert "to_regclass($1)" in query
-        if self.indexdef is None:
+        assert "pg_am" in query
+        if self.method is None:
             return None
-        return {"indexdef": self.indexdef, "schema": "tenant_a"}
+        return {"method": self.method, "schema": "tenant_a"}
 
     async def execute(self, query: str, *args: Any) -> None:
         self.executed.append(" ".join(query.split()))
@@ -78,7 +79,7 @@ async def test_an_ivfflat_index_is_dropped_and_rebuilt() -> None:
     store = _store()
     conn = _FakeConn(
         "0.6.0",
-        indexdef="CREATE INDEX tools_embedding_idx ON public.tools USING ivfflat (embedding)",
+        method="ivfflat",
     )
     await store._ensure_vector_index(conn)
     assert conn.executed[0] == 'DROP INDEX IF EXISTS "tenant_a"."tools_embedding_idx"'
@@ -218,10 +219,19 @@ async def test_dropping_ivfflat_without_an_hnsw_replacement_warns(
     store = _store()
     conn = _FakeConn(
         "0.4.4",
-        indexdef="CREATE INDEX tools_embedding_idx ON public.tools USING ivfflat (embedding)",
+        method="ivfflat",
     )
     with caplog.at_level("WARNING", logger="dotfetch.adapters.vector_stores.remote"):
         await store._ensure_vector_index(conn)
     assert conn.executed == ['DROP INDEX IF EXISTS "tenant_a"."tools_embedding_idx"']
     assert not store._hnsw
     assert any("searches are now exact" in r.getMessage() for r in caplog.records)
+
+
+async def test_an_existing_hnsw_index_is_kept() -> None:
+    """Only the access method decides; an HNSW index is never rebuilt."""
+    store = _store()
+    conn = _FakeConn("0.8.0", method="hnsw")
+    await store._ensure_vector_index(conn)
+    assert not any(sql.startswith("DROP") for sql in conn.executed)
+    assert store._hnsw
