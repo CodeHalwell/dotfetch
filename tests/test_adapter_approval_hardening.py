@@ -642,6 +642,84 @@ async def test_langgraph_missing_internals_fall_back_with_a_warning(fetcher, mon
     assert set(_tool_messages(result)) == {"A", "B"}
 
 
+@pytest.mark.parametrize("sync", [False, True])
+async def test_langgraph_calls_routed_to_nodes_of_your_own_each_run_once(fetcher, sync):
+    """Calls of one message run by separate nodes are separate tasks: nothing holds them."""
+    pytest.importorskip("langgraph.prebuilt")
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from dotfetch.langchain import LangChainAdapter
+
+    tools = await LangChainAdapter(fetcher).select("send an email message", limit=6)
+    [email] = [t for t in tools if t.name == "send_email"]
+
+    def node_for(call_id: str) -> Any:
+        def run(state: dict[str, Any]) -> dict[str, Any]:
+            [call] = [c for c in state["messages"][0].tool_calls if c["id"] == call_id]
+            return {"messages": [email.invoke({**call, "type": "tool_call"})]}
+
+        async def arun(state: dict[str, Any]) -> dict[str, Any]:
+            [call] = [c for c in state["messages"][0].tool_calls if c["id"] == call_id]
+            return {"messages": [await email.ainvoke({**call, "type": "tool_call"})]}
+
+        return run if sync else arun
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("send_a", node_for("A"))
+    builder.add_node("send_b", node_for("B"))
+    builder.add_edge(START, "send_a")
+    builder.add_edge("send_a", "send_b")
+    builder.add_edge("send_b", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "send_email", {"to": "b@x"}))
+    first = await _run(graph, {"messages": [message]}, sync)
+    result = await _approve_one_at_a_time(
+        graph, first, lambda call_id: {"approved": True, "tool_call_id": call_id}, sync
+    )
+    assert fetcher.sent == ["a@x", "b@x"]
+    assert {k: m.content for k, m in _tool_messages(result).items()} == {
+        "A": "sent:a@x",
+        "B": "sent:b@x",
+    }
+
+
+async def test_langgraph_sibling_for_a_tool_the_tool_node_lacks_does_not_hold_a_call(fetcher):
+    """A ToolNode answers a call to a tool it does not hold with an error; it never asks."""
+    pytest.importorskip("langgraph.prebuilt")
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+    from langgraph.types import Command
+
+    from dotfetch.langchain import LangChainAdapter
+
+    @fetcher.register(requires_confirmation=True)
+    def wipe_disk(disk: str) -> str:
+        """Erase every file on a disk."""
+        fetcher.sent.append(f"wiped:{disk}")
+        return f"wiped:{disk}"
+
+    await fetcher.sync()
+    tools = await LangChainAdapter(fetcher).select("send an email message", limit=6)
+    builder = StateGraph(MessagesState)
+    builder.add_node("tools", ToolNode([t for t in tools if t.name == "send_email"]))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "wipe_disk", {"disk": "c"}))
+    first = await graph.ainvoke({"messages": [message]}, THREAD)
+    assert [i.value["tool_call_id"] for i in first["__interrupt__"]] == ["A"]
+    result = await graph.ainvoke(Command(resume={"approved": True, "tool_call_id": "A"}), THREAD)
+    assert "__interrupt__" not in result
+    assert fetcher.sent == ["a@x"]
+    messages = _tool_messages(result)
+    assert messages["A"].content == "sent:a@x"
+    assert messages["B"].status == "error"
+
+
 def test_langgraph_named_call_ids():
     pytest.importorskip("langchain_core")
     from dotfetch.integrations.frameworks.langchain import _named_call_ids

@@ -52,10 +52,16 @@ def _graph(tools: list[Any], checkpointer: Any = None) -> Any:
 async def test_a_tool_node_task_exposes_the_state_the_adapter_reads():
     seen: list[dict[str, Any]] = []
 
+    nodes: list[Any] = []
+
     @lc_tool
     def probe(x: int) -> str:
-        """Record the run config."""
-        seen.append(get_config())
+        """Record the run config and the running task's node."""
+        config = get_config()
+        seen.append(config)
+        # The running task, through which the adapter finds the ToolNode and its tools.
+        task = config["configurable"]["__pregel_call"].args[0]()
+        nodes.extend(getattr(task.proc, "steps", None) or (task.proc,))
         return "ok"
 
     graph = _graph([probe])
@@ -69,6 +75,8 @@ async def test_a_tool_node_task_exposes_the_state_the_adapter_reads():
     assert callable(configurable["__pregel_send"])
     assert callable(configurable["__pregel_read"])
     assert configurable["__pregel_checkpointer"] is not None
+    [node] = [step for step in nodes if isinstance(step, ToolNode)]
+    assert set(node.tools_by_name) == {"probe"}
     messages = configurable["__pregel_read"]("messages")
     assert any(getattr(m, "tool_calls", None) for m in messages)
     assert "__pregel_push" not in (config["metadata"].get("langgraph_triggers") or ())

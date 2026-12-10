@@ -185,8 +185,10 @@ docs site's base path and the shim's message now use the new addresses.
     `interrupt()` first, and `ToolNode` runs its calls in no fixed order, so a
     decision could land on another call, which was then not run. A step now
     pauses once for each gated call until each has its own decision.
-  - `create_agent`, which runs each tool call as a task of its own, is
-    unaffected.
+  - This applies only to the calls one `ToolNode` runs together, and only to
+    gated calls for tools that node holds. `create_agent`, which runs each
+    tool call as a task of its own, and nodes of your own that call the tools
+    are unaffected.
   - This reads LangGraph's task state. A LangGraph release that no longer
     exposes it makes the adapter log one warning and fall back to the earlier
     behaviour; CI checks the state is there on the LangGraph floor and weekly

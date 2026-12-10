@@ -314,13 +314,43 @@ def _bare_approval_is_ambiguous(spec: ToolSpec, config: Mapping[str, Any]) -> bo
     return not (own_task and configurable.get("__pregel_resume_map"))
 
 
+_NOT_KNOWN = object()
+
+
+def _tool_node_tools(configurable: Mapping[str, Any]) -> Any:
+    """Tool names of the ``ToolNode`` this task runs, or ``None`` if its node is not one.
+
+    The running task is reached through LangGraph's ``__pregel_call``, whose
+    first argument is a weak reference to it, and its node is the step of its
+    ``proc`` with a ``tools_by_name`` mapping. :data:`_NOT_KNOWN` when the task
+    cannot be read.
+    """
+    call = configurable.get("__pregel_call")
+    args = getattr(call, "args", None) or ()
+    try:
+        task = args[0]() if args and callable(args[0]) else None
+    except Exception:
+        task = None
+    proc = getattr(task, "proc", None)
+    if proc is None:
+        return _NOT_KNOWN
+    for step in getattr(proc, "steps", None) or (proc,):
+        tools = getattr(step, "tools_by_name", None)
+        if isinstance(tools, Mapping):
+            return set(tools)
+    return None
+
+
 def _gated_siblings_sharing_the_task(spec: ToolSpec, config: Mapping[str, Any]) -> set[str]:
     """Ids of the other confirmation-gated calls that run in this call's task.
 
-    Empty when the call runs in a task of its own (``create_agent`` sends each
-    tool call as a separate task, with its own interrupts) or when this cannot
-    be read; only a ``ToolNode`` task that runs several calls together shares
-    its interrupts and its resume values.
+    Only a ``ToolNode`` task runs several calls of one AI message together,
+    sharing its interrupts and its resume values; it runs every call of the
+    message, and a call naming a tool it does not hold fails without asking.
+    So this is empty when the call runs in a task of its own (``create_agent``
+    sends each tool call as a separate task), when the task's node is not a
+    ``ToolNode`` (a node of your own that calls the tools, say), and when this
+    cannot be read.
     """
     call_id = _CALL_ID.get()
     if call_id is None:
@@ -332,13 +362,19 @@ def _gated_siblings_sharing_the_task(spec: ToolSpec, config: Mapping[str, Any]) 
     siblings = _pending_sibling_calls(configurable, call_id)
     if not siblings:
         return set()
+    node_tools = _tool_node_tools(configurable)
+    if node_tools is _NOT_KNOWN:
+        _warn_internals_missing()
+        return set()
+    if node_tools is None:
+        return set()
     fetcher = spec._fetcher
     try:
         gated = _gated_tool_names(fetcher)
         return {
             sibling_id
             for sibling_id, name in siblings
-            if name in gated or fetcher.requires_confirmation(name)
+            if name in node_tools and (name in gated or fetcher.requires_confirmation(name))
         }
     except Exception:
         logger.debug("Could not tell which sibling tool calls are gated.", exc_info=True)
