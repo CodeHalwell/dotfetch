@@ -655,13 +655,15 @@ async def test_langgraph_calls_routed_to_nodes_of_your_own_each_run_once(fetcher
     [email] = [t for t in tools if t.name == "send_email"]
 
     def node_for(call_id: str) -> Any:
-        def run(state: dict[str, Any]) -> dict[str, Any]:
+        # Pass the node's config on: before Python 3.11 an async node's callees
+        # see the graph run (get_config, interrupt) only through it.
+        def run(state: dict[str, Any], config) -> dict[str, Any]:
             [call] = [c for c in state["messages"][0].tool_calls if c["id"] == call_id]
-            return {"messages": [email.invoke({**call, "type": "tool_call"})]}
+            return {"messages": [email.invoke({**call, "type": "tool_call"}, config)]}
 
-        async def arun(state: dict[str, Any]) -> dict[str, Any]:
+        async def arun(state: dict[str, Any], config) -> dict[str, Any]:
             [call] = [c for c in state["messages"][0].tool_calls if c["id"] == call_id]
-            return {"messages": [await email.ainvoke({**call, "type": "tool_call"})]}
+            return {"messages": [await email.ainvoke({**call, "type": "tool_call"}, config)]}
 
         return run if sync else arun
 
