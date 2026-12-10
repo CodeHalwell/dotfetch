@@ -720,6 +720,43 @@ async def test_langgraph_sibling_for_a_tool_the_tool_node_lacks_does_not_hold_a_
     assert messages["B"].status == "error"
 
 
+async def test_langgraph_plain_tool_matching_a_confirmation_pattern_does_not_hold_a_call(fetcher):
+    """A LangChain tool of your own never asks, even if a confirmation pattern matches it."""
+    pytest.importorskip("langgraph.prebuilt")
+    from langchain_core.tools import tool as lc_tool
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+    from langgraph.types import Command
+
+    from dotfetch.langchain import LangChainAdapter
+
+    assert fetcher.requires_confirmation("delete_cache")  # the default "delete_*" pattern
+
+    @lc_tool
+    def delete_cache(key: str) -> str:
+        """Drop a cache entry."""
+        return f"dropped:{key}"
+
+    tools = await LangChainAdapter(fetcher).select("send an email message", limit=6)
+    builder = StateGraph(MessagesState)
+    email = [t for t in tools if t.name == "send_email"]
+    builder.add_node("tools", ToolNode([*email, delete_cache]))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "delete_cache", {"key": "k"}))
+    first = await graph.ainvoke({"messages": [message]}, THREAD)
+    assert [i.value["tool_call_id"] for i in first["__interrupt__"]] == ["A"]
+    result = await graph.ainvoke(Command(resume={"approved": True, "tool_call_id": "A"}), THREAD)
+    assert "__interrupt__" not in result
+    assert fetcher.sent == ["a@x"]
+    messages = _tool_messages(result)
+    assert messages["A"].content == "sent:a@x"
+    assert messages["B"].content == "dropped:k"
+
+
 def test_langgraph_named_call_ids():
     pytest.importorskip("langchain_core")
     from dotfetch.integrations.frameworks.langchain import _named_call_ids

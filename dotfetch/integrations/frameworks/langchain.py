@@ -318,7 +318,7 @@ _NOT_KNOWN = object()
 
 
 def _tool_node_tools(configurable: Mapping[str, Any]) -> Any:
-    """Tool names of the ``ToolNode`` this task runs, or ``None`` if its node is not one.
+    """The ``ToolNode``'s tools by name for this task, or ``None`` if its node is not one.
 
     The running task is reached through LangGraph's ``__pregel_call``, whose
     first argument is a weak reference to it, and its node is the step of its
@@ -337,8 +337,24 @@ def _tool_node_tools(configurable: Mapping[str, Any]) -> Any:
     for step in getattr(proc, "steps", None) or (proc,):
         tools = getattr(step, "tools_by_name", None)
         if isinstance(tools, Mapping):
-            return set(tools)
+            return tools
     return None
+
+
+def _asks_for_approval(tool: Any) -> bool:
+    """Whether ``tool`` is one of this adapter's tools and interrupts for approval.
+
+    Only those ask: another tool in the ``ToolNode`` never interrupts, even
+    when the fetcher's confirmation patterns match its name.
+    """
+    asks = getattr(tool, "_dotfetch_asks_approval", None)
+    if not callable(asks):
+        return False
+    try:
+        return bool(asks())
+    except Exception:
+        logger.debug("Could not tell whether a sibling tool asks for approval.", exc_info=True)
+        return False
 
 
 def _gated_siblings_sharing_the_task(spec: ToolSpec, config: Mapping[str, Any]) -> set[str]:
@@ -346,7 +362,9 @@ def _gated_siblings_sharing_the_task(spec: ToolSpec, config: Mapping[str, Any]) 
 
     Only a ``ToolNode`` task runs several calls of one AI message together,
     sharing its interrupts and its resume values; it runs every call of the
-    message, and a call naming a tool it does not hold fails without asking.
+    message. A sibling counts only when its tool in that node is one of this
+    adapter's and asks for approval: a call naming a tool the node does not
+    hold fails without asking, and other tools never ask.
     So this is empty when the call runs in a task of its own (``create_agent``
     sends each tool call as a separate task), when the task's node is not a
     ``ToolNode`` (a node of your own that calls the tools, say), and when this
@@ -368,20 +386,13 @@ def _gated_siblings_sharing_the_task(spec: ToolSpec, config: Mapping[str, Any]) 
         return set()
     if node_tools is None:
         return set()
-    fetcher = spec._fetcher
-    try:
-        gated = _gated_tool_names(fetcher)
-        return {
-            sibling_id
-            for sibling_id, name in siblings
-            if name in node_tools and (name in gated or fetcher.requires_confirmation(name))
-        }
-    except Exception:
-        logger.debug("Could not tell which sibling tool calls are gated.", exc_info=True)
-        return set()
+    return {sibling_id for sibling_id, name in siblings if _asks_for_approval(node_tools.get(name))}
 
 
 #: Guards taking this resume's value into the task's list (see ``_task_decisions``).
+#: A thread lock: ToolNode's sync path runs calls on threads, and its async path
+#: runs them on one event loop, which this also serialises because the guarded
+#: section never awaits. Keep it free of ``await``.
 _RESUME_LOCK = threading.Lock()
 _warned_internals_missing = False
 
@@ -653,8 +664,13 @@ def _tool_class() -> Any:
     if cached is not None:
         return cached
 
+    from pydantic import PrivateAttr
+
     class DotFetchStructuredTool(StructuredTool):  # type: ignore[misc, valid-type]
         """A dotfetch tool as a LangChain ``StructuredTool``."""
+
+        #: Whether a call of this tool interrupts the graph for approval.
+        _dotfetch_asks_approval: Any = PrivateAttr(default=None)
 
         def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
             token = _CALL_ID.set(_call_id(input))
@@ -714,6 +730,10 @@ def _spec_to_langchain(
         if decision is False or decision is _WAIT:
             from langchain_core.tools import ToolException
 
+            if decision is _WAIT:
+                logger.debug(
+                    "Holding back %r until its step's gated calls have decisions.", spec.native_name
+                )
             raise ToolException(_REJECTED_TEXT if decision is False else _AWAITING_OTHERS_TEXT)
         try:
             return await _execute(
@@ -737,6 +757,10 @@ def _spec_to_langchain(
         if decision is False or decision is _WAIT:
             from langchain_core.tools import ToolException
 
+            if decision is _WAIT:
+                logger.debug(
+                    "Holding back %r until its step's gated calls have decisions.", spec.native_name
+                )
             raise ToolException(_REJECTED_TEXT if decision is False else _AWAITING_OTHERS_TEXT)
         trace_ids = _trace_ids()
         try:
@@ -755,7 +779,7 @@ def _spec_to_langchain(
                 raise
             raise _tool_exception(exc, error_formatter) from exc
 
-    return tool_cls.from_function(
+    tool = tool_cls.from_function(
         func=_run,
         coroutine=_arun,
         name=spec.native_name,
@@ -763,6 +787,9 @@ def _spec_to_langchain(
         args_schema=spec.parameters,
         handle_tool_error=model_mode,
     )
+    if hasattr(tool, "_dotfetch_asks_approval"):
+        tool._dotfetch_asks_approval = lambda: model_mode and _needs_approval(spec)
+    return tool
 
 
 class LangChainAdapter(BaseFrameworkAdapter):

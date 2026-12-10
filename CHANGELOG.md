@@ -186,7 +186,8 @@ docs site's base path and the shim's message now use the new addresses.
     decision could land on another call, which was then not run. A step now
     pauses once for each gated call until each has its own decision.
   - This applies only to the calls one `ToolNode` runs together, and only to
-    gated calls for tools that node holds. `create_agent`, which runs each
+    calls of that node's dotfetch tools that ask for approval (a LangChain
+    tool of your own never asks, even if a confirmation pattern matches it). `create_agent`, which runs each
     tool call as a task of its own, and nodes of your own that call the tools
     are unaffected.
   - This reads LangGraph's task state. A LangGraph release that no longer
