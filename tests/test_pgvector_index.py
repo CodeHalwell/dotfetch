@@ -209,3 +209,19 @@ async def test_search_applies_settings_in_the_same_transaction_as_the_query() ->
         ("SET LOCAL hnsw.ef_search = 40; SET LOCAL hnsw.iterative_scan = strict_order", True),
         ("fetch", True),
     ]
+
+
+async def test_dropping_ivfflat_without_an_hnsw_replacement_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On old pgvector the broken IVFFlat index goes, and the downgrade to exact search is loud."""
+    store = _store()
+    conn = _FakeConn(
+        "0.4.4",
+        indexdef="CREATE INDEX tools_embedding_idx ON public.tools USING ivfflat (embedding)",
+    )
+    with caplog.at_level("WARNING", logger="dotfetch.adapters.vector_stores.remote"):
+        await store._ensure_vector_index(conn)
+    assert conn.executed == ['DROP INDEX IF EXISTS "tenant_a"."tools_embedding_idx"']
+    assert not store._hnsw
+    assert any("searches are now exact" in r.getMessage() for r in caplog.records)

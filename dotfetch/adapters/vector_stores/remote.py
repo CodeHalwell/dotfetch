@@ -1077,14 +1077,21 @@ class PGVectorStore:
         async with self._pool.acquire() as conn:
             # The IF NOT EXISTS forms below are not safe against each other: two
             # processes starting at once can both try to create the table (or
-            # rebuild an old IVFFlat index) and one fails on the catalogue. A
-            # transaction-scoped advisory lock runs the setup one at a time.
+            # rebuild an old IVFFlat index) and one fails on the catalogue.
+            # Transaction-scoped advisory locks run the setup one at a time: a
+            # shared one for the extension, then one per table, so rebuilding a
+            # large table's index does not hold up other tables.
             async with conn.transaction():
                 await conn.fetchval(
-                    "SELECT pg_advisory_xact_lock(hashtext($1))", "dotfetch:pgvector_setup"
+                    "SELECT pg_advisory_xact_lock(hashtext($1))", "dotfetch:pgvector_extension"
                 )
-                # Enable vector extension
                 await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+
+            async with conn.transaction():
+                await conn.fetchval(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"dotfetch:pgvector_setup:{self._table_name}",
+                )
 
                 # Create table
                 await conn.execute(f"""
@@ -1160,18 +1167,30 @@ class PGVectorStore:
             index_name,
         )
         indexdef = row["indexdef"] if row is not None else None
+        self._iterative_scan = parsed >= (0, 8, 0)
+        can_build_hnsw = parsed >= (0, 5, 0) and self._dimension <= _HNSW_MAX_DIMENSIONS
         if indexdef is not None and "ivfflat" in indexdef.lower():
-            logger.info(
-                "Replacing the IVFFlat index on %s with HNSW (IVFFlat built on an "
-                "empty table loses recall); this rebuild runs once",
-                self._table_name,
-            )
+            if can_build_hnsw:
+                logger.info(
+                    "Replacing the IVFFlat index on %s with HNSW (IVFFlat built on an "
+                    "empty table loses recall); this rebuild runs once",
+                    self._table_name,
+                )
+            else:
+                logger.warning(
+                    "Dropping the IVFFlat index on %s (built on an empty table, it "
+                    "loses recall). HNSW needs pgvector 0.5.0+ and at most %d "
+                    "dimensions (found %s, %d), so searches are now exact",
+                    self._table_name,
+                    _HNSW_MAX_DIMENSIONS,
+                    version,
+                    self._dimension,
+                )
             schema = row["schema"].replace('"', '""')
             await conn.execute(f'DROP INDEX IF EXISTS "{schema}"."{index_name}"')
             indexdef = None
 
-        self._iterative_scan = parsed >= (0, 8, 0)
-        if parsed < (0, 5, 0) or self._dimension > _HNSW_MAX_DIMENSIONS:
+        if not can_build_hnsw:
             self._hnsw = False
             if indexdef is None:
                 logger.info(
