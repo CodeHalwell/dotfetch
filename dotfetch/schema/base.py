@@ -64,6 +64,27 @@ def _is_unbounded(max_repeat: Any) -> bool:
     )
 
 
+def _fixed_width(body: Any) -> bool:
+    """Whether every match of ``body`` has the same length."""
+    try:
+        low, high = body.getwidth()
+    except Exception:
+        return False
+    return bool(low == high)
+
+
+def _varies(min_repeat: Any, max_repeat: Any, body: Any) -> bool:
+    """Whether a repeat can split its input more than one way.
+
+    An unbounded or large repeat can -- unless it is an exact count of a
+    fixed-width body, such as ``[0-9a-f]{32}``, which always consumes the same
+    characters and so offers nothing to backtrack over.
+    """
+    if not _is_unbounded(max_repeat):
+        return False
+    return not (min_repeat == max_repeat and _fixed_width(body))
+
+
 def _first_literal(alternative: Any) -> Any:
     """The literal an alternative must start with, or ``None`` if it has none."""
     for op, arg in alternative:
@@ -198,8 +219,8 @@ def _backtracks_exponentially(parsed: Any, inside_repeat: bool = False, depth: i
     for op, arg in parsed:
         name = str(op)
         if name in ("MAX_REPEAT", "MIN_REPEAT"):
-            _min, max_repeat, body = arg
-            unbounded = _is_unbounded(max_repeat)
+            min_repeat, max_repeat, body = arg
+            unbounded = _varies(min_repeat, max_repeat, body)
             if unbounded and inside_repeat:
                 return True
             target = body
@@ -208,7 +229,11 @@ def _backtracks_exponentially(parsed: Any, inside_repeat: bool = False, depth: i
                 target = body[0][1][-1]
             if unbounded and _delimited(target):
                 continue
-            if _backtracks_exponentially(body, inside_repeat or unbounded, depth + 1):
+            # An exact count still repeats its body many times, so an
+            # ambiguous alternation inside it (``(a|a){32}``) is still judged
+            # as being inside a repeat.
+            repeated = inside_repeat or _is_unbounded(max_repeat)
+            if _backtracks_exponentially(body, repeated, depth + 1):
                 return True
         elif name in ("POSSESSIVE_REPEAT", "ATOMIC_GROUP"):
             continue
@@ -247,7 +272,7 @@ def _collect_repeats(parsed: Any, repeats: list[Any], literals: set[int], depth:
         if name == "LITERAL":
             literals.add(arg)
         elif name in ("MAX_REPEAT", "MIN_REPEAT"):
-            if _is_unbounded(arg[1]):
+            if _varies(arg[0], arg[1], arg[2]):
                 repeats.append(arg[2])
             _collect_repeats(arg[2], repeats, literals, depth + 1)
         elif name == "POSSESSIVE_REPEAT":

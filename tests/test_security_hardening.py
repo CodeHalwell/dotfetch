@@ -644,7 +644,22 @@ class TestDelimitedPatternsStayEnforced:
         with pytest.raises(UnsafePatternError):
             compile_schema_pattern(pattern)
 
+    @pytest.mark.parametrize(
+        "pattern", [r"^(?:[0-9a-f]{32})+$", r"^(?:[A-Z]{2}[0-9]{20})+$", r"^([0-9]{4}){5}$"]
+    )
+    def test_exact_count_of_fixed_width_body_is_accepted(self, pattern: str) -> None:
+        assert compile_schema_pattern(pattern).pattern == pattern
+        assert pattern_input_limit(pattern) == PATTERN_INPUT_MAX
+
+    @pytest.mark.parametrize("pattern", [r"(a+){20}", r"^(a|a){32}$", r"(?:x{20}x*)+"])
+    def test_exact_count_of_variable_body_is_still_refused(self, pattern: str) -> None:
+        with pytest.raises(UnsafePatternError):
+            compile_schema_pattern(pattern)
+
     def test_constraint_is_enforced_not_dropped(self) -> None:
+        hex_ids = {"type": "string", "pattern": r"^(?:[0-9a-f]{32})+$"}
+        assert check_json_constraints("ab" * 16, hex_ids, "ids") is None
+        assert check_json_constraints("invalid", hex_ids, "ids") is not None
         schema = {"type": "string", "pattern": r"^(?:[0-9]+[;,:])+[0-9]+$"}
         assert check_json_constraints("1;2,3", schema, "ids") is None
         assert check_json_constraints("invalid", schema, "ids") is not None
