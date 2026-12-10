@@ -130,7 +130,9 @@ async def execute_tool_calls(response: Any, **kwargs: Any) -> list[dict[str, Any
     """Run the tool calls in a model ``response`` on the default instance.
 
     Accepts the arguments of :meth:`DotFetch.execute_tool_calls` (``dialect``,
-    ``parallel``, ...) and returns results ready to send back to the model.
+    ``parallel``, ``tools``, ``namespaces``, ...) and returns results ready to
+    send back to the model. Pass ``tools=`` (what you offered the model) so a
+    call naming anything else is refused.
     """
     return await default_fetcher().execute_tool_calls(response, **kwargs)
 

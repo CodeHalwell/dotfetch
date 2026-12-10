@@ -7,6 +7,7 @@ health-metric fields common to tools and MCP servers.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import uuid
@@ -17,6 +18,217 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+try:  # Python 3.11+
+    from re import _constants as _sre_constants
+    from re import _parser as _sre_parser
+except ImportError:  # pragma: no cover - Python 3.10
+    import sre_constants as _sre_constants  # type: ignore[no-redef]
+    import sre_parse as _sre_parser  # type: ignore[no-redef]
+
+#: Longest string a schema ``pattern`` is run against. Past it the value is
+#: refused rather than matched: even a well-behaved pattern costs time in
+#: proportion to its input, and nothing a tool call legitimately carries in a
+#: pattern-constrained field is this long.
+PATTERN_INPUT_MAX = 10_000
+
+#: A repeat this large or larger is treated as unbounded when judging a
+#: pattern: ``(a{1,99}){1,99}`` backtracks like ``(a+)+`` for any input that
+#: matters.
+_UNBOUNDED_REPEAT = 16
+
+
+class UnsafePatternError(re.error):
+    """A schema ``pattern`` that can take exponential time to evaluate.
+
+    A subclass of :class:`re.error` on purpose: every caller already treats a
+    pattern Python cannot compile as "not enforced, and say so", and a
+    pattern that is unsafe to run belongs in exactly that bucket.
+    """
+
+
+def _is_unbounded(max_repeat: Any) -> bool:
+    return max_repeat is _sre_constants.MAXREPEAT or (
+        isinstance(max_repeat, int) and max_repeat >= _UNBOUNDED_REPEAT
+    )
+
+
+def _first_literal(alternative: Any) -> Any:
+    """The literal an alternative must start with, or ``None`` if it has none."""
+    for op, arg in alternative:
+        if op is _sre_constants.LITERAL:
+            return arg
+        if op is _sre_constants.SUBPATTERN:
+            return _first_literal(arg[-1])
+        return None
+    return None
+
+
+def _may_match(item: Any, code: int) -> bool:
+    """Whether a single parsed item could match the character ``code``.
+
+    Errs towards ``True``: an item this does not understand is assumed to
+    match, which keeps the pattern classed as unsafe.
+    """
+    op, arg = item
+    name = str(op)
+    if name == "LITERAL":
+        return bool(arg == code)
+    if name == "NOT_LITERAL":
+        return bool(arg != code)
+    if name != "IN":
+        return True
+    char = chr(code)
+    negate = False
+    hit = False
+    for member_op, member_arg in arg:
+        member = str(member_op)
+        if member == "NEGATE":
+            negate = True
+        elif member == "LITERAL":
+            hit = hit or member_arg == code
+        elif member == "RANGE":
+            hit = hit or member_arg[0] <= code <= member_arg[1]
+        elif member == "CATEGORY":
+            category = str(member_arg)
+            if category.endswith("NOT_DIGIT"):
+                hit = hit or not char.isdigit()
+            elif category.endswith("DIGIT"):
+                hit = hit or char.isdigit()
+            elif category.endswith("NOT_SPACE"):
+                hit = hit or not char.isspace()
+            elif category.endswith("SPACE"):
+                hit = hit or char.isspace()
+            elif category.endswith("NOT_WORD"):
+                hit = hit or not (char.isalnum() or char == "_")
+            elif category.endswith("WORD"):
+                hit = hit or char.isalnum() or char == "_"
+            else:
+                return True
+        else:
+            return True
+    return hit != negate
+
+
+def _delimited(body: Any) -> bool:
+    """Whether every repeat in ``body`` is fenced off by a mandatory literal.
+
+    ``([a-z0-9]+-)*`` nests a repeat in a repeat, yet cannot backtrack
+    exponentially: each pass must consume a ``-``, which the inner repeat
+    cannot, so there is only one way to split the input. That shape -- slugs,
+    dotted versions, comma lists -- is far too common in real schemas to
+    refuse. It holds when the body is a plain sequence with a required
+    literal that none of its single-item repeats can match.
+    """
+    literals = [arg for op, arg in body if str(op) == "LITERAL"]
+    if not literals:
+        return False
+    for op, arg in body:
+        name = str(op)
+        if name == "LITERAL":
+            continue
+        if name in ("MAX_REPEAT", "MIN_REPEAT"):
+            inner = arg[2]
+            if len(inner) != 1 or str(inner[0][0]) not in ("LITERAL", "NOT_LITERAL", "IN"):
+                return False
+            if not any(not _may_match(inner[0], literal) for literal in literals):
+                return False
+            continue
+        if name in ("IN", "NOT_LITERAL", "AT"):
+            continue
+        return False
+    return True
+
+
+def _backtracks_exponentially(parsed: Any, inside_repeat: bool = False, depth: int = 0) -> bool:
+    """Whether a parsed pattern has a construct that backtracks exponentially.
+
+    Two shapes do: a repeat inside a repeat (``(a+)+``), and a repeated
+    alternation whose branches can begin the same way (``(a|aa)+``). An
+    alternation whose branches each start with a different literal
+    (``(foo|bar)+``) is deterministic and left alone. Possessive repeats and
+    atomic groups never backtrack into their body, so they end the search.
+    """
+    if depth > 64:
+        return True
+    for op, arg in parsed:
+        name = str(op)
+        if name in ("MAX_REPEAT", "MIN_REPEAT"):
+            _min, max_repeat, body = arg
+            unbounded = _is_unbounded(max_repeat)
+            if unbounded and inside_repeat:
+                return True
+            target = body
+            # See through one capturing or non-capturing group: ``(x+-)*``.
+            if len(body) == 1 and str(body[0][0]) == "SUBPATTERN":
+                target = body[0][1][-1]
+            if unbounded and _delimited(target):
+                continue
+            if _backtracks_exponentially(body, inside_repeat or unbounded, depth + 1):
+                return True
+        elif name in ("POSSESSIVE_REPEAT", "ATOMIC_GROUP"):
+            continue
+        elif name == "BRANCH":
+            alternatives = arg[1]
+            if inside_repeat:
+                firsts = [_first_literal(alternative) for alternative in alternatives]
+                if None in firsts or len(set(firsts)) != len(firsts):
+                    return True
+            if any(
+                _backtracks_exponentially(alternative, inside_repeat, depth + 1)
+                for alternative in alternatives
+            ):
+                return True
+        elif name == "SUBPATTERN":
+            if _backtracks_exponentially(arg[-1], inside_repeat, depth + 1):
+                return True
+        elif name in ("ASSERT", "ASSERT_NOT"):
+            if _backtracks_exponentially(arg[1], inside_repeat, depth + 1):
+                return True
+        elif name == "GROUPREF_EXISTS":
+            for branch in arg[1:]:
+                if branch is not None and _backtracks_exponentially(
+                    branch, inside_repeat, depth + 1
+                ):
+                    return True
+    return False
+
+
+def unusable_pattern_reason(exc: re.error) -> str:
+    """Why a pattern is not being enforced, for the warning that says so."""
+    if isinstance(exc, UnsafePatternError):
+        return "is unsafe to run on untrusted input"
+    return "Python's re cannot compile"
+
+
+@functools.lru_cache(maxsize=1024)
+def compile_schema_pattern(pattern: str) -> re.Pattern[str]:
+    """Compile a JSON Schema ``pattern`` for use on caller-supplied values.
+
+    Schemas imported from an MCP server or an agent card are stored as given,
+    and their patterns are then run over arguments a model or a remote client
+    chose. Python's ``re`` backtracks, so ``^(a+)+$`` against thirty
+    characters stalls the event loop for seconds and doubles with each
+    further character -- outside any per-call timeout, because validation
+    happens before the handler is dispatched.
+
+    Raises:
+        UnsafePatternError: The pattern nests repeats in a way that can
+            backtrack exponentially. Callers treat it like any other
+            :class:`re.error`: the constraint is reported and not enforced.
+        re.error: Python's ``re`` cannot compile the pattern.
+    """
+    compiled = re.compile(pattern)
+    try:
+        parsed = _sre_parser.parse(pattern)
+    except Exception:  # pragma: no cover - compiled above, so it parses
+        return compiled
+    if _backtracks_exponentially(parsed):
+        raise UnsafePatternError(
+            "nested or ambiguous repetition can take exponential time; "
+            "rewrite it without a repeat inside a repeat"
+        )
+    return compiled
 
 __all__ = [
     "HealthMetrics",
@@ -136,8 +348,16 @@ def check_json_constraints(value: Any, schema: dict[str, Any], path: str) -> str
                 return f"{describe_path(path)} must be at most {max_length} characters"
         pattern = schema.get("pattern")
         if isinstance(pattern, str) and pattern:
+            if len(value) > PATTERN_INPUT_MAX:
+                # Refused, not skipped: an unchecked value would be let
+                # through, and matching one this long is the cost the cap
+                # exists to avoid.
+                return (
+                    f"{describe_path(path)} is too long to check against its pattern "
+                    f"(more than {PATTERN_INPUT_MAX} characters)"
+                )
             try:
-                matches = re.search(pattern, value) is not None
+                matches = compile_schema_pattern(pattern).search(value) is not None
             except re.error as exc:
                 # Fail open: a pattern Python's ``re`` can't compile is often
                 # a valid ECMA-262 one (``\p{L}``), and rejecting every value
@@ -145,10 +365,11 @@ def check_json_constraints(value: Any, schema: dict[str, Any], path: str) -> str
                 # Logged because the constraint is then silently unenforced —
                 # without this the schema's author gets no signal at all.
                 logger.warning(
-                    "Parameter '%s' declares a pattern %r that Python's re "
-                    "cannot compile (%s); the constraint is not enforced.",
+                    "Parameter '%s' declares a pattern %r that %s (%s); "
+                    "the constraint is not enforced.",
                     path,
                     pattern,
+                    unusable_pattern_reason(exc),
                     exc,
                 )
                 matches = True

@@ -896,12 +896,14 @@ def _pattern_key_validator(
 
     from pydantic import TypeAdapter
 
+    from dotfetch.schema.base import compile_schema_pattern
+
     compiled: list[tuple[Any, Any]] = []
     for index, (regex, subschema) in enumerate(patterns.items()):
         if not isinstance(regex, str):
             continue
         try:
-            matcher = re.compile(regex)
+            matcher = compile_schema_pattern(regex)
         except re.error:
             # Fail open, as the executor does for an ECMA-only pattern.
             continue

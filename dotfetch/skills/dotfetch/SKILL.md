@@ -318,8 +318,9 @@ Exactly one of `command` / `url` is required. Discovered tool names are normalis
 ## A2A
 
 ```python
-fetcher.serve_a2a(host="0.0.0.0", port=8080)
+fetcher.serve_a2a(port=8080)  # binds 127.0.0.1
 # Agent Card at: http://localhost:8080/.well-known/agent.json
+# Any other bind needs auth_token=... (callers send it via A2AAgentConfig(headers=...)).
 ```
 
 Skills exposed: `tool_discovery` (semantic search) and `tool_execution` (run a tool).

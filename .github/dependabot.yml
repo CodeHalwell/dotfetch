@@ -1,0 +1,16 @@
+# Keeps the commit-pinned actions in .github/workflows current. Actions are
+# pinned to full SHAs so a moved tag cannot change what a privileged job runs;
+# this is what stops those pins going stale.
+#
+# Python and npm dependencies are deliberately not listed: pyproject.toml's
+# floors and caps encode resolution conflicts that an automated bump would
+# reintroduce (see the comments there).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

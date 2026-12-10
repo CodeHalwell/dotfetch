@@ -507,6 +507,14 @@ mcp = [
     # agent-framework-core[all] pins mcp>=1.24,<2; standalone
     # `dotfetch[mcp]` installs may resolve 2.x.
     # Source: https://pypi.org/pypi/mcp/json (verified 2026-08-03)
+    # NOT raised to 1.30.0 (attempted 2026-12-10, REVERTED): pip-audit reports
+    # five advisories against mcp <1.30.0 / <2.2.0 (CVE-2026-59951, -115563,
+    # -116684, -116685, -116686), but `uv lock` proves the `all` extra cannot
+    # take the fix -- crewai>=1.15.22 together with google-adk>=2.6.1,<2.8
+    # pins mcp to exactly 1.28.1 (>=1.28.1,<1.29). Raising the floor here makes
+    # the project unresolvable. Standalone `dotfetch[mcp]` installs resolve
+    # the latest release and are not affected; revisit when either upstream
+    # widens its mcp range.
     "mcp>=1.27.2,<3",
 ]
 a2a = [

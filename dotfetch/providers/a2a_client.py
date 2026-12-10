@@ -125,6 +125,7 @@ class A2AClient:
             client = self._get_http_client()
             response = await client.get(
                 f"{self._base_url}/.well-known/agent.json",
+                headers=dict(self.config.headers) or None,
                 timeout=10.0,
             )
             response.raise_for_status()
@@ -258,6 +259,7 @@ class A2AClient:
                     "params": task_request.model_dump(),
                     "id": 1,
                 },
+                headers=dict(self.config.headers) or None,
                 timeout=30.0,
             )
             response.raise_for_status()

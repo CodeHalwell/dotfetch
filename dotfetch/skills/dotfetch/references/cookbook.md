@@ -213,9 +213,14 @@ print(analysis.format_text())
 ## Recipe 6: A2A — expose dotfetch as an agent network endpoint
 
 ```python
-fetcher.serve_a2a(host="0.0.0.0", port=8080)
+fetcher.serve_a2a(port=8080)  # loopback only
 # Agent Card lives at http://localhost:8080/.well-known/agent.json
 # Skills exposed: tool_discovery (semantic search), tool_execution (run a tool)
+
+# tool_execution runs any registered tool, so a network-reachable server needs a token:
+fetcher.serve_a2a(host="0.0.0.0", port=8080, auth_token=os.environ["A2A_TOKEN"],
+                  allowed_hosts=["agents.example.com"])
+# Callers: A2AAgentConfig(name=..., url=..., headers={"Authorization": "Bearer ..."})
 ```
 
 Consume another A2A agent's skills as dotfetch-managed tools:

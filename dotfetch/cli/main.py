@@ -286,6 +286,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Endpoint path for http/sse (default: /mcp for http, /sse for sse).",
     )
+    serve_parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        metavar="HOST:PORT",
+        help="Host header value to accept for http/sse (repeatable; e.g. tools.example.com:443 "
+        "or 10.0.0.5:*). Defaults to the loopback names when --host is loopback; required "
+        "for DNS-rebinding protection on any other bind.",
+    )
+    serve_parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=None,
+        metavar="ORIGIN",
+        help="Origin header value to accept for http/sse (repeatable; e.g. https://app.example.com).",
+    )
 
     # Two spellings reach the same code: `install-skill` (original) and
     # `install skill`, which is what people reach for by analogy with every
@@ -508,6 +524,12 @@ async def _run_serve_mcp(fetcher: DotFetch, args: argparse.Namespace) -> int:
             f"http://{args.host}:{args.port}{endpoint}",
             file=sys.stderr,
         )
+    transport_options: dict[str, list[str]] = {}
+    if transport != "stdio":
+        if args.allowed_host:
+            transport_options["allowed_hosts"] = args.allowed_host
+        if args.allowed_origin:
+            transport_options["allowed_origins"] = args.allowed_origin
     try:
         await fetcher.serve_mcp(
             transport=transport,
@@ -517,6 +539,7 @@ async def _run_serve_mcp(fetcher: DotFetch, args: argparse.Namespace) -> int:
             port=args.port,
             path=args.path,
             expose=args.expose,
+            **transport_options,
         )
     except KeyboardInterrupt:
         pass

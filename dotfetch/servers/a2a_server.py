@@ -6,12 +6,16 @@ Exposes dotfetch as an A2A agent with tool discovery and execution skills.
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
+import urllib.parse
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from dotfetch.schema.a2a import AgentCard, AgentSkill, TaskResponse
 from dotfetch.schema.execution import ToolCall
+from dotfetch.servers.guard import host_allowed
 
 if TYPE_CHECKING:
     from dotfetch import DotFetch
@@ -19,13 +23,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def generate_agent_card(fetcher: DotFetch, base_url: str) -> AgentCard:
+def generate_agent_card(
+    fetcher: DotFetch, base_url: str, *, requires_auth: bool = False
+) -> AgentCard:
     """
     Generate an Agent Card for the DotFetch instance.
 
     Args:
         fetcher: DotFetch instance
         base_url: Base URL where the A2A server is hosted
+        requires_auth: Advertise that tasks need a bearer token.
 
     Returns:
         Agent card describing dotfetch's capabilities
@@ -60,7 +67,7 @@ def generate_agent_card(fetcher: DotFetch, base_url: str) -> AgentCard:
                 output_modes=["text"],
             ),
         ],
-        authentication=None,  # Basic authentication can be added
+        authentication={"schemes": ["bearer"]} if requires_auth else None,
         provider={
             "organization": "dotfetch",
             "url": "https://github.com/CodeHalwell/dotfetch",
@@ -89,13 +96,31 @@ def _first_text(messages: Any) -> str:
     raise ValueError("no text part found; expected at least one message with a text part")
 
 
-def create_a2a_server(fetcher: DotFetch, base_url: str = "http://localhost:8080") -> Any:
+def create_a2a_server(
+    fetcher: DotFetch,
+    base_url: str = "http://localhost:8080",
+    *,
+    auth_token: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+) -> Any:
     """
     Create a FastAPI application serving the A2A protocol.
+
+    The ``tool_execution`` skill runs any registered tool by name. This app
+    is therefore only as private as you make it: set ``auth_token``, or mount
+    it behind something that authenticates callers.
 
     Args:
         fetcher: DotFetch instance to expose
         base_url: Base URL for the server
+        auth_token: When set, ``POST /tasks/send`` must carry
+            ``Authorization: Bearer <auth_token>``. The agent card stays
+            public so the agent can be discovered.
+        allowed_hosts: ``Host`` header values to accept (``"name:port"`` or
+            ``"name:*"``). When set, a request for any other host is refused,
+            as is a browser request whose ``Origin`` is another host -- the
+            two checks that stop DNS rebinding and cross-site requests.
+            :meth:`DotFetch.serve_a2a` fills this in for a loopback bind.
 
     Returns:
         FastAPI application instance
@@ -105,6 +130,7 @@ def create_a2a_server(fetcher: DotFetch, base_url: str = "http://localhost:8080"
     """
     try:
         from fastapi import FastAPI, HTTPException
+        from fastapi.responses import JSONResponse
     except ImportError as e:
         raise ImportError(
             "FastAPI is required for A2A server. Install with: pip install fastapi uvicorn (or uv add fastapi uvicorn)"
@@ -117,7 +143,47 @@ def create_a2a_server(fetcher: DotFetch, base_url: str = "http://localhost:8080"
     )
 
     # Generate agent card
-    agent_card = generate_agent_card(fetcher, base_url)
+    agent_card = generate_agent_card(fetcher, base_url, requires_auth=bool(auth_token))
+    hosts = list(allowed_hosts) if allowed_hosts else None
+    expected_token = auth_token.encode("utf-8") if auth_token else None
+
+    @app.middleware("http")
+    async def guard(request: Any, call_next: Any) -> Any:
+        """Refuse requests this server should not act on, before any handler.
+
+        A middleware rather than per-route checks so that nothing added
+        later is reachable around it.
+        """
+        headers = request.headers
+        if hosts is not None:
+            if not host_allowed(headers.get("host"), hosts):
+                return JSONResponse({"detail": "Invalid Host header"}, status_code=421)
+            origin = headers.get("origin")
+            if origin and not host_allowed(urllib.parse.urlsplit(origin).netloc, hosts):
+                return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            # JSON only, whatever the installed FastAPI does with other
+            # bodies: a web page can send text/plain (or no content type at
+            # all) cross-site without a preflight, and FastAPI releases
+            # before strict content-type checking parsed the latter as JSON.
+            content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return JSONResponse(
+                    {"detail": "Content-Type must be application/json"}, status_code=415
+                )
+            if expected_token is not None:
+                scheme, _, supplied = headers.get("authorization", "").partition(" ")
+                # Constant-time, so the token cannot be recovered a byte at a
+                # time from how long a refusal takes.
+                if scheme.lower() != "bearer" or not hmac.compare_digest(
+                    supplied.strip().encode("utf-8"), expected_token
+                ):
+                    return JSONResponse(
+                        {"detail": "Missing or invalid bearer token"},
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+        return await call_next(request)
 
     @app.get("/.well-known/agent.json")
     async def get_agent_card() -> dict[str, Any]:

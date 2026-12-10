@@ -350,6 +350,15 @@ class A2AAgentConfig(BaseModel):
     name: str
     url: str
     namespace: str = "default"
+    headers: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Extra HTTP headers sent to the agent (``Authorization: Bearer ...`` "
+            "for an agent that requires a token). Kept out of repr(), and never "
+            "copied into tool metadata or the vector store."
+        ),
+        repr=False,
+    )
 
     model_config = ConfigDict(validate_assignment=True)
 

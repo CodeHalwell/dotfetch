@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+Fixes from a security audit of 0.27.0. Three change defaults; they are listed
+first.
+
+**Changed defaults.**
+
+- `serve_a2a()` now binds `127.0.0.1`, not `0.0.0.0`. The A2A server runs any
+  registered tool by name and had no authentication, so the old default let
+  anything that could reach the port run your tools. Binding another interface
+  now raises `ValueError` unless you pass `auth_token="..."` (required as
+  `Authorization: Bearer ...` on `POST /tasks/send`) or
+  `allow_unauthenticated=True` for a server behind an authenticating proxy.
+  `create_a2a_server()` takes `auth_token` and `allowed_hosts` too. The server
+  also refuses request bodies that are not `application/json`, and, when
+  `allowed_hosts` is set (the default on loopback), requests for another `Host`
+  or from another `Origin`. To call an agent that requires a token, use the new
+  `A2AAgentConfig(headers={"Authorization": "Bearer ..."})`; the headers are
+  kept out of `repr()`, tool metadata and the vector store.
+- `serve_mcp("http")` and `serve_mcp("sse")` on a loopback host now accept only
+  loopback `Host` and `Origin` headers. Previously the MCP SDK's DNS-rebinding
+  protection was off unless you passed `allowed_hosts`, so a web page could
+  reach a local server. A client connecting by another hostname needs that
+  name in `allowed_hosts`; the `serve-mcp` command gains `--allowed-host` and
+  `--allowed-origin` for this. Other binds are unchanged but now log a warning,
+  as these transports have no authentication.
+- `execute_tool_calls()` refuses a tool call addressed as `namespace.name`.
+  Provider schemas only carry the bare name, so a model sending a qualified
+  one was reaching for a tool it had not been shown, and it ran. Pass the new
+  `tools=` (what you offered the model, in any dialect) to refuse every call
+  outside it, or `namespaces=` to resolve bare names in those namespaces only.
+  `tools=` is recommended for every loop.
+
+**Fixed.**
+
+- `SecurityPolicy(allowed_domains=...)` could be bypassed. The policy decoded a
+  URL before parsing it, so `http://allowed.example%2F@evil.example/` was
+  judged by `allowed.example` while httpx, requests, urllib3 and urllib all
+  connect to `evil.example`. Every way a client could read the URL is now
+  checked and all resulting hosts must be allowed. URLs in dictionary keys,
+  `bytes` values and sets are scanned as well, and allow-list entries match
+  case-insensitively.
+- Capabilities were not enforced anywhere. `SecurityPolicy` gains
+  `allowed_capabilities`: when set, the executor refuses a tool declaring a
+  capability outside it and retrieval leaves such tools out. The default,
+  `None`, restricts nothing. `ConversationContext.user_capabilities` is now
+  honoured by retrieval, and an empty list means "none" rather than "all"
+  (`ConversationContextManager(user_capabilities=[])` used to widen it).
+- A JSON Schema `pattern` or `patternProperties` regex that backtracks
+  exponentially, such as `^(a+)+$`, stalled the event loop during argument
+  validation, outside the call timeout. A remote MCP server could supply one.
+  Such patterns are now reported and not enforced, the same treatment as a
+  pattern Python cannot compile, and a value longer than 10,000 characters is
+  refused rather than matched. Delimited repeats like `^([a-z0-9]+-)*[a-z0-9]+$`
+  are unaffected.
+- A NUL or other control character in a tool description (from a remote MCP
+  server or agent card) reached the vector store, where PostgreSQL rejects it
+  and every later sync failed. `ToolDefinition` now strips control characters
+  other than tab and newline from `description` and `extended_description`.
+
+**Repository.**
+
+- Every GitHub Action is pinned to a commit and kept current by Dependabot.
+  The Qodana job no longer holds `contents: write`.
+- The publish workflow refuses to send a commit to PyPI that `main` does not
+  contain, for release-triggered and manual runs.
+- `uv.lock` picks up fixed releases of 24 packages with published advisories
+  (aiohttp, authlib, cryptography, pillow, pypdf, nltk, filelock and others).
+  `mcp` stays at 1.28.1 in the lock: `crewai` and `google-adk` together pin it
+  there, so the `all` extra cannot take 1.30.0. A standalone `dotfetch[mcp]`
+  install resolves the latest release.
+
+
 **Fixed.** Printing or logging an `EmbedderConfig`, `VectorStoreConfig` or
 `LLMConfig` (or a `DotFetchConfig` holding one), for instance in an f-string, a
 log line or a traceback, showed its `api_key` in full. The key is now kept out

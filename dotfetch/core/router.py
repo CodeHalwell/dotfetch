@@ -788,6 +788,15 @@ class SemanticRouter:
         if query.namespaces and tool.namespace not in query.namespaces:
             return False
 
+        # Permission context: a tool needing a capability the caller does not
+        # hold is not offered. The field defaults to every capability, so this
+        # only bites when a caller narrows it -- and an empty list then means
+        # "holds none", not "unrestricted".
+        if tool.capabilities and not set(tool.capabilities).issubset(
+            query.context.user_capabilities
+        ):
+            return False
+
         if req_caps or exc_caps:
             tool_caps = set(tool.capabilities)
             if req_caps and not req_caps.issubset(tool_caps):

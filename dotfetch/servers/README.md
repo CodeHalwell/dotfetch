@@ -26,4 +26,22 @@ await fetcher.serve_mcp(transport="stdio", mode="dynamic")  # or "http" / "sse";
 ```
 
 Server helpers are thin wrappers around the core facade and adapters. They do not require additional
-configuration beyond what is already present in `DotFetchConfig`.***
+configuration beyond what is already present in `DotFetchConfig`.
+
+## Who can reach a server
+
+Both servers run registered tools for whoever is asking, so decide who that is.
+
+- **stdio MCP** is reachable only by the process that spawned it.
+- **HTTP MCP** (`serve_mcp("http" | "sse")`) binds `127.0.0.1` by default and, on a loopback bind,
+  accepts only loopback `Host` and `Origin` values — which is what stops a web page reaching it by
+  DNS rebinding. It has no authentication. For any other bind pass `allowed_hosts=[...]`
+  (`--allowed-host` on the CLI) and put it behind an authenticating proxy. A mounted
+  `streamable_http_app()` gets no defaults: pass `allowed_hosts` yourself.
+- **A2A** (`serve_a2a`) binds `127.0.0.1` by default. Binding anything else requires
+  `auth_token=...` (checked as `Authorization: Bearer`), or `allow_unauthenticated=True` when a
+  proxy in front authenticates. Callers supply the token with
+  `A2AAgentConfig(headers={"Authorization": "Bearer ..."})`. `create_a2a_server(...)` takes the same
+  `auth_token` and `allowed_hosts` for mounting into your own app.
+
+Confirmation-gated tools stay pending over both protocols: a remote caller cannot approve one.***

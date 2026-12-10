@@ -40,7 +40,11 @@ class ConversationContextManager:
         self._tools_used: list[str] = []
         self._tools_failed: list[str] = []
         self._conversation_summary: str | None = None
-        self._user_capabilities = user_capabilities or [cap for cap in ToolCapability]
+        # ``is None``, not ``or``: an empty list is a caller who holds no
+        # capabilities, and must not be widened to one who holds them all.
+        self._user_capabilities = (
+            [cap for cap in ToolCapability] if user_capabilities is None else list(user_capabilities)
+        )
 
     def add_message(self, role: str, content: str) -> None:
         """
