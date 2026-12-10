@@ -44,4 +44,8 @@ Both servers run registered tools for whoever is asking, so decide who that is.
   `A2AAgentConfig(headers={"Authorization": "Bearer ..."})`. `create_a2a_server(...)` takes the same
   `auth_token` and `allowed_hosts` for mounting into your own app.
 
+Rate limits are per process, not per caller: `SecurityPolicy(max_requests_per_minute=...)` keeps
+one window for the whole fetcher, so one client of a shared server can use it up for the others.
+Apply per-client limits in the proxy in front.
+
 Confirmation-gated tools stay pending over both protocols: a remote caller cannot approve one.***

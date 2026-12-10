@@ -53,6 +53,10 @@ DEFAULT_CACHE_PATH = Path.home() / ".cache" / "dotfetch" / "embeddings.sqlite"
 #: schema is unchanged and old entries stay valid.
 _QUERY_SCOPE = "\x00query\x00"
 
+# Table names are constants interpolated into SQL, never caller input.
+_DOCUMENT_TABLE = "embeddings"
+_QUERY_TABLE = "query_embeddings"
+
 
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -66,6 +70,14 @@ class CachedEmbedder:
             delegated to it.
         cache_path: Path to the SQLite cache file. Defaults to
             ``~/.cache/dotfetch/embeddings.sqlite``.
+        max_cached_queries: How many query embeddings to keep. Documents are
+            a bounded set; queries are whatever users type, so without a
+            ceiling the file grows for as long as the process is used. The
+            oldest are dropped past the limit. ``0`` keeps none on disk.
+
+    The cache file is created readable by its owner only, in a directory
+    created the same way: vectors can be inverted to something close to the
+    text they came from, and queries are user input.
     """
 
     def __init__(
@@ -73,10 +85,23 @@ class CachedEmbedder:
         embedder: EmbeddingAdapter,
         *,
         cache_path: str | os.PathLike[str] | None = None,
+        max_cached_queries: int = 10_000,
     ) -> None:
+        if max_cached_queries < 0:
+            raise ValueError("max_cached_queries must be 0 or greater")
         self._embedder = embedder
+        self._max_cached_queries = max_cached_queries
         self._cache_path = Path(cache_path) if cache_path else DEFAULT_CACHE_PATH
-        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+        # mode applies only to directories this call creates; an existing one
+        # is the user's to manage.
+        self._cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not self._cache_path.exists():
+            # Created before SQLite opens it, so there is no moment at which
+            # the file exists with the umask's wider permissions.
+            try:
+                os.close(os.open(self._cache_path, os.O_CREAT | os.O_WRONLY, 0o600))
+            except OSError:  # pragma: no cover - sqlite3.connect reports it
+                pass
         # A connection-per-instance is fine — SQLite handles per-connection
         # serialisation internally. We disable the same-thread check because
         # this is read from anyio-driven async code that may bounce calls
@@ -99,6 +124,19 @@ class CachedEmbedder:
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS embeddings (
+                    embedder_id TEXT NOT NULL,
+                    text_hash TEXT NOT NULL,
+                    embedding TEXT NOT NULL,
+                    PRIMARY KEY (embedder_id, text_hash)
+                )
+                """
+            )
+            # Queries live apart from documents so they can be capped without
+            # touching document vectors. Not WITHOUT ROWID: the implicit rowid
+            # is the insertion order the cap evicts by.
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS query_embeddings (
                     embedder_id TEXT NOT NULL,
                     text_hash TEXT NOT NULL,
                     embedding TEXT NOT NULL,
@@ -145,7 +183,7 @@ class CachedEmbedder:
         embedder_id = self.get_embedder_id()
         key = _hash(f"{_QUERY_SCOPE}{query}")
 
-        cached = await asyncio.to_thread(self._lookup_batch, embedder_id, [key])
+        cached = await asyncio.to_thread(self._lookup_batch, embedder_id, [key], _QUERY_TABLE)
         hit = cached.get(key)
         # Under the same lock as the SQLite work (#427): one embedder is shared
         # across event loops in different threads (see ``__init__``), and a
@@ -160,7 +198,8 @@ class CachedEmbedder:
             return hit
 
         vector = await embed_query(self._embedder, query)
-        await asyncio.to_thread(self._store_batch, embedder_id, [(key, vector)])
+        if self._max_cached_queries > 0:
+            await asyncio.to_thread(self._store_batch, embedder_id, [(key, vector)], _QUERY_TABLE)
         return vector
 
     async def embed_text(self, text: str) -> list[float]:
@@ -232,7 +271,7 @@ class CachedEmbedder:
         return [o for o in outputs if o is not None]
 
     def _lookup_batch(
-        self, embedder_id: str, hashes: list[str]
+        self, embedder_id: str, hashes: list[str], table: str = _DOCUMENT_TABLE
     ) -> dict[str, list[float]]:
         if not hashes:
             return {}
@@ -246,7 +285,7 @@ class CachedEmbedder:
                 chunk = unique_hashes[i : i + 500]
                 placeholders = ",".join("?" * len(chunk))
                 rows = cur.execute(
-                    f"SELECT text_hash, embedding FROM embeddings "
+                    f"SELECT text_hash, embedding FROM {table} "
                     f"WHERE embedder_id = ? AND text_hash IN ({placeholders})",
                     (embedder_id, *chunk),
                 ).fetchall()
@@ -258,16 +297,23 @@ class CachedEmbedder:
         self,
         embedder_id: str,
         items: list[tuple[str, list[float]]],
+        table: str = _DOCUMENT_TABLE,
     ) -> None:
         with self._db_lock, self._conn:
             self._conn.executemany(
-                "INSERT OR REPLACE INTO embeddings "
+                f"INSERT OR REPLACE INTO {table} "
                 "(embedder_id, text_hash, embedding) VALUES (?, ?, ?)",
                 [
                     (embedder_id, h, json.dumps(emb))
                     for h, emb in items
                 ],
             )
+            if table == _QUERY_TABLE:
+                self._conn.execute(
+                    f"DELETE FROM {_QUERY_TABLE} WHERE rowid NOT IN "
+                    f"(SELECT rowid FROM {_QUERY_TABLE} ORDER BY rowid DESC LIMIT ?)",
+                    (self._max_cached_queries,),
+                )
 
     async def health_check(self) -> bool:
         return await self._embedder.health_check()

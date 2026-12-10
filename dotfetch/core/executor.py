@@ -17,11 +17,11 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from dotfetch.schema.base import (
-    PATTERN_INPUT_MAX,
     RECONSTRUCTED_STRING_FORMATS,
     compile_schema_pattern,
     describe_path,
     json_identity_key,
+    pattern_input_limit,
     schema_declares_null,
     unusable_pattern_reason,
 )
@@ -1436,13 +1436,14 @@ class ExecutionEngine:
                         exc,
                     )
                     continue
+                limit = pattern_input_limit(regex)
                 for prop_name, prop_value in value.items():
-                    if isinstance(prop_name, str) and len(prop_name) > PATTERN_INPUT_MAX:
+                    if isinstance(prop_name, str) and len(prop_name) > limit:
                         return (
                             False,
                             matched,
                             f"{describe_path(path)} has a key too long to check against "
-                            f"patternProperties (more than {PATTERN_INPUT_MAX} characters)",
+                            f"patternProperties (more than {limit} characters)",
                         )
                     if not compiled.search(prop_name):
                         continue

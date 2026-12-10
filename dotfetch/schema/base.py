@@ -32,6 +32,17 @@ except ImportError:  # pragma: no cover - Python 3.10
 #: pattern-constrained field is this long.
 PATTERN_INPUT_MAX = 10_000
 
+#: Backtracking steps a single pattern check may cost in the worst case. A
+#: pattern that is not exponential can still be polynomial: ``^\w*\w*\w*x$``
+#: is cubic, and at the 10,000-character cap that is hours, not milliseconds.
+#: The input a pattern is run against is therefore capped at the length where
+#: ``length ** degree`` reaches this budget -- about a tenth of a second.
+_PATTERN_STEP_BUDGET = 100_000_000
+
+#: Characters the degree estimate tries, alongside every literal the pattern
+#: itself names: one from each class a real pattern is likely to repeat.
+_PROBE_CHARACTERS = "aZ0 \n\t-_./@:,;=+#\"'\\é\x00"
+
 #: A repeat this large or larger is treated as unbounded when judging a
 #: pattern: ``(a{1,99}){1,99}`` backtracks like ``(a+)+`` for any input that
 #: matters.
@@ -194,6 +205,88 @@ def _backtracks_exponentially(parsed: Any, inside_repeat: bool = False, depth: i
     return False
 
 
+def _collect_repeats(parsed: Any, repeats: list[Any], literals: set[int], depth: int = 0) -> None:
+    """Gather the bodies of unbounded, backtracking repeats and every literal."""
+    if depth > 64:
+        return
+    for op, arg in parsed:
+        name = str(op)
+        if name == "LITERAL":
+            literals.add(arg)
+        elif name in ("MAX_REPEAT", "MIN_REPEAT"):
+            if _is_unbounded(arg[1]):
+                repeats.append(arg[2])
+            _collect_repeats(arg[2], repeats, literals, depth + 1)
+        elif name == "POSSESSIVE_REPEAT":
+            _collect_repeats(arg[2], [], literals, depth + 1)
+        elif name == "ATOMIC_GROUP":
+            _collect_repeats(arg, [], literals, depth + 1)
+        elif name == "BRANCH":
+            for alternative in arg[1]:
+                _collect_repeats(alternative, repeats, literals, depth + 1)
+        elif name == "SUBPATTERN":
+            _collect_repeats(arg[-1], repeats, literals, depth + 1)
+        elif name in ("ASSERT", "ASSERT_NOT"):
+            _collect_repeats(arg[1], repeats, literals, depth + 1)
+        elif name == "GROUPREF_EXISTS":
+            for branch in arg[1:]:
+                if branch is not None:
+                    _collect_repeats(branch, repeats, literals, depth + 1)
+
+
+def _body_may_match(body: Any, code: int) -> bool:
+    """Whether a repeat's body could consume the character ``code``."""
+    for item in body:
+        name = str(item[0])
+        if name == "AT":
+            continue
+        if name in ("LITERAL", "NOT_LITERAL", "IN"):
+            if _may_match(item, code):
+                return True
+        else:
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=1024)
+def pattern_input_limit(pattern: str) -> int:
+    """The longest value ``pattern`` may be run against.
+
+    :data:`PATTERN_INPUT_MAX` for a pattern that scans its input once. Lower
+    for one whose repeats can hand the same characters back and forth: each
+    unbounded repeat able to match one character multiplies the work by the
+    input length, as does searching from every start position when the pattern
+    is not anchored. The estimate counts, for the character most repeats can
+    match, how many can -- so ``^\\d+-\\d+$`` stays linear in practice but is
+    counted as quadratic, which costs it nothing below 10,000 characters,
+    while ``^\\w*\\w*\\w*x$`` is held to a few hundred.
+
+    A pattern that cannot be parsed gets the full cap; it is never run.
+    """
+    try:
+        parsed = _sre_parser.parse(pattern)
+    except Exception:
+        return PATTERN_INPUT_MAX
+    repeats: list[Any] = []
+    literals: set[int] = set()
+    _collect_repeats(parsed, repeats, literals)
+    if not repeats:
+        return PATTERN_INPUT_MAX
+    first = parsed[0] if len(parsed) else None
+    anchored = (
+        first is not None
+        and str(first[0]) == "AT"
+        and str(first[1]) in ("AT_BEGINNING", "AT_BEGINNING_STRING")
+    )
+    probes = {ord(char) for char in _PROBE_CHARACTERS} | literals
+    degree = max(sum(_body_may_match(body, code) for body in repeats) for code in probes)
+    if not anchored:
+        degree += 1
+    if degree <= 1:
+        return PATTERN_INPUT_MAX
+    return max(1, min(PATTERN_INPUT_MAX, int(_PATTERN_STEP_BUDGET ** (1 / degree))))
+
+
 def unusable_pattern_reason(exc: re.error) -> str:
     """Why a pattern is not being enforced, for the warning that says so."""
     if isinstance(exc, UnsafePatternError):
@@ -348,13 +441,14 @@ def check_json_constraints(value: Any, schema: dict[str, Any], path: str) -> str
                 return f"{describe_path(path)} must be at most {max_length} characters"
         pattern = schema.get("pattern")
         if isinstance(pattern, str) and pattern:
-            if len(value) > PATTERN_INPUT_MAX:
+            limit = pattern_input_limit(pattern)
+            if len(value) > limit:
                 # Refused, not skipped: an unchecked value would be let
                 # through, and matching one this long is the cost the cap
                 # exists to avoid.
                 return (
                     f"{describe_path(path)} is too long to check against its pattern "
-                    f"(more than {PATTERN_INPUT_MAX} characters)"
+                    f"(more than {limit} characters)"
                 )
             try:
                 matches = compile_schema_pattern(pattern).search(value) is not None

@@ -1700,7 +1700,13 @@ async def test_context_provider_per_turn_surface_adapts_to_tool_result() -> None
     from dotfetch import DotFetchContextProvider
     from dotfetch.query import last_tool_result, last_user_text
 
-    fetcher = DotFetch(embedder=_KeywordEmbedder())
+    # This test is about routing, not approval: the default policy gates
+    # ``refund_*``, and a policy-gated tool is now ``always_require`` in AF, so
+    # the run would pause for approval on round 2 instead of reaching round 3.
+    fetcher = DotFetch(
+        embedder=_KeywordEmbedder(),
+        security_policy=SecurityPolicy(require_confirmation=["delete_*"]),
+    )
 
     @fetcher.register
     def get_weather(city: str) -> str:

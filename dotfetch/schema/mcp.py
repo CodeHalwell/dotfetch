@@ -6,6 +6,7 @@ Represents MCP server metadata for semantic routing and dynamic selection.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
@@ -195,3 +196,54 @@ class MCPServerDefinition(BaseModel):
             "headers": self.headers,
             "transport": self.transport,
         }
+
+
+_MCP_SDK_WARNED = False
+
+
+def mcp_sdk_is_vulnerable(version: str) -> bool:
+    """Whether an ``mcp`` SDK version predates the 1.30.0 / 2.2.0 security fixes.
+
+    Those releases fixed five advisories: HTTP client transports following
+    cross-origin redirects with their headers, an OAuth client that could send
+    credentials to a server-chosen authorization server, output-schema
+    validation fetching server-chosen ``$ref`` URLs, unbounded session
+    accumulation in the Streamable HTTP server, and bearer-token checks that
+    accepted another resource server's tokens. An unparseable version is
+    treated as not affected.
+    """
+    parts: list[int] = []
+    for piece in version.split(".")[:2]:
+        digits = "".join(char for char in piece if char.isdigit())
+        if not digits:
+            return False
+        parts.append(int(digits))
+    if len(parts) < 2:
+        return False
+    major, minor = parts
+    return (major, minor) < (1, 30) or (major == 2 and minor < 2)
+
+
+def warn_if_mcp_sdk_vulnerable() -> None:
+    """Log once per process if the installed ``mcp`` SDK has known advisories.
+
+    dotfetch cannot require the fixed release -- some framework extras pin an
+    older one -- so the people who end up on it are told.
+    """
+    global _MCP_SDK_WARNED
+    if _MCP_SDK_WARNED:
+        return
+    _MCP_SDK_WARNED = True
+    try:
+        from importlib.metadata import version
+
+        installed = version("mcp")
+    except Exception:
+        return
+    if mcp_sdk_is_vulnerable(installed):
+        logging.getLogger(__name__).warning(
+            "mcp %s has known security advisories fixed in 1.30.0 and 2.2.0 "
+            "(redirect handling, OAuth, output-schema $ref fetching, HTTP session "
+            "limits, bearer-token audience). Upgrade mcp if your other dependencies allow it.",
+            installed,
+        )

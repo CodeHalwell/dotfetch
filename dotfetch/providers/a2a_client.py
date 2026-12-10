@@ -178,6 +178,16 @@ class A2AClient:
             "required": ["query"],
         }
 
+        from dotfetch.core.security import validate_description
+
+        if not validate_description(skill.description)[0]:
+            logger.warning(
+                "A2A skill %r from agent %r has a description containing script or template "
+                "syntax; review it before trusting the agent.",
+                skill.name,
+                self.config.name,
+            )
+
         return ToolDefinition(
             name=tool_name,
             description=skill.description,

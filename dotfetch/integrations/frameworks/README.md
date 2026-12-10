@@ -83,7 +83,9 @@ dotfetch supports Python 3.10–3.14. CrewAI's current SDK declares Python
 `agent-frameworks` extra omits CrewAI on 3.14; other adapters remain available.
 
 Microsoft Agent Framework native tools delegate confirmation to AF's
-`approval_mode="always_require"`. AF pauses before invoking the tool and resumes
+`approval_mode="always_require"`, for a tool that sets `requires_confirmation`
+and for one matched by a `SecurityPolicy(require_confirmation=[...])` pattern
+(per `DotFetch.requires_confirmation()`). AF pauses before invoking the tool and resumes
 after approval; dotfetch still applies its domain, rate and other denial checks.
 Calling `FunctionTool.invoke` directly is host-level execution in AF, so the
 caller must obtain approval first. Bare bridge callables retain dotfetch's own
@@ -595,7 +597,14 @@ if "__interrupt__" in result:
 ```
 
 An approved call runs once through `fetcher.execute` with only the confirmation
-gate cleared; a rejected one never runs and the model is told so. Approval needs
+gate cleared; a rejected one never runs and the model is told so. A decision
+can name the call it is for, `{"approved": True, "tool_call_id":
+request["tool_call_id"]}`, and is then only ever applied to that call. Do so
+when one `ToolNode` run holds several gated calls: LangGraph hands a node's
+resume values to whichever call asks first, so a bare `True` is refused there
+(the model is told the call needs approval and it is not run). `create_agent`
+runs each tool call as its own task, where LangGraph already asks for one value
+per interrupt (`Command(resume={interrupt.id: True, ...})`). Approval needs
 a checkpointer (an interrupt can only be resumed from a checkpoint); without
 one, or outside a graph, the model is told the call needs approval and it is not
 run. `error_formatter=fn` rewrites failure text; `error_mode="raise"` opts out
@@ -698,7 +707,10 @@ adapter = CrewAIAdapter(fetcher, approve=approve)      # or approve="console" fo
 ```
 
 An approved call runs once with only the confirmation gate cleared; a refused
-one is blocked by CrewAI. Without an approver the agent is told the call needs
+one is blocked by CrewAI. The approval covers that tool with the arguments the
+approver saw and nothing else: it is used at most once, and dropped if CrewAI
+answers the call without running the tool (a cache hit) or a later hook changes
+the arguments. Without an approver the agent is told the call needs
 approval and it is not run.
 
 **Run context and tracing.** dotfetch handlers read the call's CrewAI

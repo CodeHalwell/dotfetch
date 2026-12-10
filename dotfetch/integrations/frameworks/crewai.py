@@ -15,7 +15,10 @@ mechanisms:
   CrewAI ``before_tool_call`` hook. With an approver (``approve=`` a callable,
   or ``"console"`` for CrewAI's ``request_human_input`` prompt) an approved
   call runs once with only dotfetch's confirmation gate cleared and a refused one
-  is blocked; without one the agent is told the call needs approval.
+  is blocked; without one the agent is told the call needs approval. An
+  approval is bound to the tool and the arguments the approver saw, is used at
+  most once, and is dropped by an ``after_tool_call`` hook, so it never carries
+  over to another call.
 - **Run context** -- a dotfetch tool reads the CrewAI agent, task and crew of the
   call with :func:`current_crew_context`, or through
   :func:`dotfetch.current_tool_invocation`.
@@ -105,8 +108,10 @@ Approver = Callable[[ApprovalRequest], bool]
 _HOOK_CONTEXT: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "dotfetch_crewai_hook_context", default=None
 )
-#: The tool instance whose next call the approver just allowed. CrewAI runs the
-#: hook and then the tool in the same context, so this is consumed by that call.
+#: ``(tool instance, canonical arguments)`` of the call the approver just allowed.
+#: CrewAI runs the hook and then the tool in the same context, so that call
+#: consumes it; a call with other arguments does not match, and the
+#: ``after_tool_call`` hook drops it if CrewAI skipped the tool body (a cache hit).
 _APPROVED: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "dotfetch_crewai_approved", default=None
 )
@@ -141,6 +146,24 @@ def _console_approver(request: ApprovalRequest) -> bool:
     )
     answer = context.request_human_input(prompt) if context is not None else ""
     return str(answer).strip().lower() in {"y", "yes"}
+
+
+def _canonical_arguments(tool: Any, arguments: Any) -> str:
+    """The arguments of a call as a canonical string, for binding an approval to them.
+
+    CrewAI validates the model's input through the tool's ``args_schema`` before
+    the tool body sees it (defaults filled in, values coerced), so both the
+    hook's ``tool_input`` and the body's keyword arguments are passed through
+    that schema here; the same call then compares equal on both sides.
+    """
+    args = dict(arguments or {})
+    validate = getattr(getattr(tool, "args_schema", None), "model_validate", None)
+    if validate is not None:
+        try:
+            args = dict(validate(args).model_dump())
+        except Exception:  # invalid input: compare it as given
+            pass
+    return json.dumps(args, sort_keys=True, default=repr)
 
 
 def _fetcher_tool(context: Any) -> Any:
@@ -180,12 +203,26 @@ def _fetcher_before_tool_call(context: Any) -> bool | None:
         approved = False
     if not approved:
         return False  # CrewAI blocks the call and tells the agent
-    _APPROVED.set(tool)
+    # Bound to the arguments the approver saw. A later hook that edits
+    # ``tool_input`` therefore voids the approval rather than widening it.
+    _APPROVED.set((tool, _canonical_arguments(tool, arguments)))
+    return None
+
+
+def _fetcher_after_tool_call(context: Any) -> None:
+    """CrewAI ``after_tool_call`` hook: an approval never outlives its call.
+
+    CrewAI runs this for every call, including one it blocked or answered from
+    its cache without running the tool body, so an unused approval is dropped
+    here instead of waiting for whichever call reaches the tool next.
+    """
+    _APPROVED.set(None)
+    _HOOK_CONTEXT.set(None)
     return None
 
 
 def _install_hook() -> None:
-    """Register dotfetch's ``before_tool_call`` hook with CrewAI once per process."""
+    """Register dotfetch's tool-call hooks with CrewAI once per process."""
     global _HOOK_INSTALLED
     if _HOOK_INSTALLED:
         return
@@ -199,6 +236,12 @@ def _install_hook() -> None:
             _HOOK_INSTALLED = True
             return
         register_before_tool_call_hook(_fetcher_before_tool_call)
+        try:
+            from crewai.hooks import register_after_tool_call_hook
+        except ImportError:  # the approval is still argument-bound and used once
+            logger.debug("CrewAI has no after_tool_call hook.")
+        else:
+            register_after_tool_call_hook(_fetcher_after_tool_call)
         _HOOK_INSTALLED = True
 
 
@@ -269,7 +312,16 @@ def _spec_to_crewai(
         context = _HOOK_CONTEXT.get()
         if context is not None and _fetcher_tool(context) is not tool:
             context = None  # a stale context from another tool's call
-        approved = model_mode and _APPROVED.get() is tool
+        # Consume the approval whatever happens next: it is for one call, and
+        # only for the tool and arguments the approver was shown.
+        grant = _APPROVED.get()
+        _APPROVED.set(None)
+        approved = (
+            model_mode
+            and grant is not None
+            and grant[0] is tool
+            and grant[1] == _canonical_arguments(tool, kwargs)
+        )
         coro = execute_spec(
             spec,
             kwargs,
@@ -285,8 +337,6 @@ def _spec_to_crewai(
             if not model_mode:
                 raise
             return _failure(exc, error_formatter)
-        finally:
-            _APPROVED.set(None)
 
     # CrewAI's BaseTool is a Pydantic v2 model: ``name`` / ``description`` are
     # declared fields and MUST be set via the constructor. ``_run`` closes over

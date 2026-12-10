@@ -20,7 +20,7 @@ from mcp.client.stdio import stdio_client
 from mcp.types import PaginatedRequestParams
 
 from dotfetch.schema.config import MCPServerConfig
-from dotfetch.schema.mcp import mcp_server_tag
+from dotfetch.schema.mcp import mcp_server_tag, warn_if_mcp_sdk_vulnerable
 from dotfetch.schema.tool import ToolDefinition, ToolSource
 
 # ``ToolDefinition.name`` must match ``^[a-z][a-z0-9_]*$``, but MCP tool names
@@ -149,6 +149,25 @@ def _split_description(raw: str | None, tool_name: str, server_name: str) -> tup
     )
 
 
+def _warn_on_suspicious_description(description: str, tool_name: str, server_name: str) -> None:
+    """Flag a remote description that carries markup or template syntax.
+
+    A tool's description is read by the model, and an MCP server writes its
+    own. The tool is still registered -- these patterns also occur in honest
+    descriptions -- but the operator is told which one to look at.
+    """
+    from dotfetch.core.security import validate_description
+
+    valid, _reason = validate_description(description)
+    if not valid:
+        logger.warning(
+            "MCP tool %r from server %r has a description containing script or template "
+            "syntax; review it before trusting the server.",
+            tool_name,
+            server_name,
+        )
+
+
 class MCPClient:
     """
     Client for connecting to MCP servers.
@@ -177,6 +196,7 @@ class MCPClient:
             config: Configuration for the MCP server to connect to
         """
         self.config = config
+        warn_if_mcp_sdk_vulnerable()
         self._session: ClientSession | None = None
         self._connected = False
         # Persistent-session machinery (see class docstring)
@@ -540,6 +560,8 @@ class MCPClient:
                 as_dict = None
             if as_dict:
                 metadata["mcp_annotations"] = as_dict
+
+        _warn_on_suspicious_description(description, name, self.config.name)
 
         # Create ToolDefinition with MCP source
         return ToolDefinition(

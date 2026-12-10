@@ -29,6 +29,15 @@ from sympy import solve, symbols, sympify
 
 from dotfetch import create_default_fetcher
 
+# These tools are a demo catalogue, not a template for production. Several
+# act on the machine they run on -- files, environment, the network, a
+# subprocess -- with whatever arguments the model chooses. The ones that
+# change or delete something are registered with requires_confirmation=True,
+# so a call comes back pending until your code approves it with
+# ToolCall(require_confirmation=False). Before reusing any of them, confine
+# paths to a directory you choose and restrict URLs with
+# SecurityPolicy(allowed_domains=[...]).
+
 # Create the instance using the factory function
 # Users can also call create_default_fetcher() for a fresh instance
 tools = create_default_fetcher()
@@ -96,6 +105,10 @@ def calculate_date_difference(date1: str, date2: str) -> int:
 )
 def solve_equation(equation: str, variable: str) -> Any:
     """Solve a simple algebraic equation for the given variable."""
+    # sympify() evaluates its input as Python, so a model-written "equation"
+    # is code. Only arithmetic over names and numbers gets through.
+    if "__" in equation or not re.fullmatch(r"[\w\s+\-*/^().,=]*", equation):
+        raise ValueError("equation may contain only numbers, names and arithmetic operators")
     var = symbols(variable)
     expr = sympify(equation)
     solution = solve(expr, var)
@@ -185,6 +198,7 @@ def read_text_file(path: str) -> str:
 @tools.register(
     tags=["fs", "file"],
     examples=["save this text to output.txt", "write these lines to a file"],
+    requires_confirmation=True,
 )
 def write_text_file(path: str, content: str) -> str:
     """Write content to a text file."""
@@ -196,6 +210,7 @@ def write_text_file(path: str, content: str) -> str:
 @tools.register(
     tags=["fs", "file"],
     examples=["add this line to the end of log.txt", "append text to a file"],
+    requires_confirmation=True,
 )
 def append_text_file(path: str, content: str) -> str:
     """Append content to a text file."""
@@ -207,6 +222,7 @@ def append_text_file(path: str, content: str) -> str:
 @tools.register(
     tags=["fs", "file"],
     examples=["delete old_report.csv", "remove this file"],
+    requires_confirmation=True,
 )
 def delete_file(path: str) -> str:
     """Delete a file."""
@@ -227,6 +243,7 @@ def create_directory(path: str) -> str:
 @tools.register(
     tags=["fs", "directory"],
     examples=["remove the build folder and everything in it", "delete this directory"],
+    requires_confirmation=True,
 )
 def delete_directory(path: str) -> str:
     """Delete a directory and all its contents."""
@@ -264,6 +281,7 @@ def get_file_extension(path: str) -> str:
 @tools.register(
     tags=["fs", "file"],
     examples=["move report.pdf into the archive folder", "rename this file"],
+    requires_confirmation=True,
 )
 def move_file(src: str, dst: str) -> str:
     """Move a file or directory to a new location."""
@@ -341,6 +359,7 @@ def get_environment_variable(name: str, default: str | None = None) -> str | Non
 @tools.register(
     tags=["system", "env"],
     examples=["set DEBUG=true in the environment", "export an environment variable"],
+    requires_confirmation=True,
 )
 def set_environment_variable(name: str, value: str) -> str:
     """Set the value of an environment variable."""
@@ -429,6 +448,7 @@ def http_get_status(url: str) -> int:
 @tools.register(
     tags=["network", "http"],
     examples=["POST this JSON to the API endpoint", "send a JSON payload to this URL"],
+    requires_confirmation=True,
 )
 def http_post_json(url: str, data: dict[str, Any]) -> dict[str, Any]:
     """Send a POST request with JSON data."""
@@ -1095,6 +1115,7 @@ def snake_to_camel(text: str) -> str:
 @tools.register(
     tags=["system"],
     examples=["run ls -la in the shell", "execute this terminal command"],
+    requires_confirmation=True,
 )
 def run_shell_command(command: str) -> dict[str, Any]:
     """Run a shell command and return its output and exit code.

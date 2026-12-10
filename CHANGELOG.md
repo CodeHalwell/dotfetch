@@ -73,11 +73,61 @@ first.
   The Qodana job no longer holds `contents: write`.
 - The publish workflow refuses to send a commit to PyPI that `main` does not
   contain, for release-triggered and manual runs.
-- `uv.lock` picks up fixed releases of 24 packages with published advisories
-  (aiohttp, authlib, cryptography, pillow, pypdf, nltk, filelock and others).
-  `mcp` stays at 1.28.1 in the lock: `crewai` and `google-adk` together pin it
-  there, so the `all` extra cannot take 1.30.0. A standalone `dotfetch[mcp]`
-  install resolves the latest release.
+- `uv.lock` picks up fixed releases of 28 packages with published advisories
+  (aiohttp, authlib, cryptography, pillow, pypdf, nltk, torch, transformers,
+  sentence-transformers and others), and `mcp` 1.30.0 through a uv override.
+  The `mcp` floor in the extras could not be raised: `crewai` and `google-adk`
+  together pin 1.28.1, and the releases of both that accept 1.30 need Python
+  3.11. So `pip install dotfetch[all]` still resolves 1.28.1, and dotfetch
+  now logs a warning when it runs on an `mcp` SDK older than 1.30.0 / 2.2.0.
+- The docs site moves to Astro 7 (the only release line with the fix for a
+  critical advisory), which needs Node 22. `npm run dev` and `npm run preview`
+  bind localhost; `dev:host` and `preview:host` expose them.
+- New: `SECURITY.md`, a CodeQL workflow, and an `author_association` filter on
+  the `@claude` workflow.
+
+**Also fixed (lower severity).**
+
+- `LanceDBVectorStore()` with no `db_path` always uses `~/.dotfetch/lancedb`.
+  It used to open `./.dotfetch/lancedb` when the per-user database did not
+  exist, so a database committed to a repository was served to the model of
+  anyone who ran dotfetch in a clone. If you relied on a database in the
+  working directory, pass `db_path=".dotfetch/lancedb"`; a warning says so
+  when one is found.
+- A schema pattern with overlapping repeats, such as `^\w*\w*\w*x$`, is
+  polynomial, not exponential, and at the 10,000-character cap took hours.
+  The cap is now set per pattern from how its repeats overlap: unchanged for
+  patterns that scan once, a few hundred characters for cubic ones.
+- `Skill` names may not contain `.`. Skills are stored as `namespace.name`, so
+  `("acme", "prod.deploy")` overwrote `("acme.prod", "deploy")`.
+- `DotFetchConfig.from_yaml()` errors no longer quote the offending value,
+  which for a mistyped `api_key` was the key.
+- `CachedEmbedder` creates its file and directory readable by the owner only,
+  and keeps at most `max_cached_queries` (default 10,000) query embeddings
+  where it used to keep every query ever made. Query vectors cached by an
+  earlier release are not read and can be removed by deleting the file.
+- `NomicEmbedder` loads a model repository's own code (`trust_remote_code`)
+  only for `nomic-ai/` models unless you pass `trust_remote_code=True`, and
+  takes `revision=` to pin what is loaded.
+- `execute_tool_calls()` answers a call whose tool name is malformed with an
+  error for that call, where it used to raise and lose the whole batch.
+- Framework approval flows are bound to the call they approve. CrewAI: an
+  approval is tied to the tool and its arguments, used once, and cleared after
+  the call, so it cannot carry over to a later call with other arguments.
+  LangGraph: a resume value can name its call with
+  `{"approved": True, "tool_call_id": ...}`, and a bare `True` is refused when
+  several gated calls are pending in one `ToolNode` step, where it could
+  approve the wrong one. A single pending call resumes with `True` as before.
+- Agent Framework: tools gated by a `SecurityPolicy(require_confirmation=...)`
+  pattern, not only by `requires_confirmation=True`, now raise an approval
+  request. They used to fail with "confirmation required" and could never be
+  approved, so runs that call `delete_*`, `payment_*`, `drop_*` or `refund_*`
+  tools under the default policy now pause for approval.
+- Descriptions from MCP servers and A2A agents that contain script or template
+  syntax are reported with a warning at discovery.
+- The demo tools under `examples/project_demo` that delete, write or execute
+  are registered with `requires_confirmation=True`, and `solve_equation`
+  accepts arithmetic only.
 
 
 **Fixed.** Printing or logging an `EmbedderConfig`, `VectorStoreConfig` or

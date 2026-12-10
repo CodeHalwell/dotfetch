@@ -1,0 +1,463 @@
+"""Regression tests for the framework adapters' human-approval handling.
+
+Three hardening fixes, each exercised against the real framework package:
+
+- CrewAI: an approval is bound to the tool *and* the arguments the approver
+  saw, is used at most once, and is dropped by the ``after_tool_call`` hook.
+- LangGraph: an approval is specific to one tool call; a bare ``True`` is
+  refused when it could have been meant for another gated call.
+- Agent Framework: a tool gated only by a ``SecurityPolicy`` pattern is wrapped
+  with ``approval_mode="always_require"`` so AF can approve it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from typing import Any
+
+import pytest
+
+from dotfetch import DotFetch
+from dotfetch.adapters.embedders.simple import SimpleEmbedder
+from dotfetch.core.security import SecurityPolicy
+
+os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("CREWAI_TRACING_ENABLED", "false")
+
+
+async def _build(**kwargs: Any) -> DotFetch:
+    g = DotFetch(embedder=SimpleEmbedder(dimension=256), **kwargs)
+    g.sent = []  # type: ignore[attr-defined]
+
+    @g.register(requires_confirmation=True)
+    def send_email(to: str, subject: str = "hello") -> str:
+        """Send an email message to a recipient."""
+        g.sent.append(to)  # type: ignore[attr-defined]
+        return f"sent:{to}"
+
+    @g.register
+    def get_weather(city: str) -> str:
+        """Get the current weather forecast for a city."""
+        return f"sunny in {city}"
+
+    @g.register
+    def delete_record(record_id: str) -> str:
+        """Delete a stored record by its identifier."""
+        g.sent.append(f"deleted:{record_id}")  # type: ignore[attr-defined]
+        return f"deleted:{record_id}"
+
+    await g.sync()
+    return g
+
+
+@pytest.fixture
+async def fetcher():
+    g = await _build()
+    yield g
+    await g.close()
+
+
+# --------------------------------------------------------------------------- #
+# CrewAI: the approval is bound to (tool, arguments) and never outlives its call
+# --------------------------------------------------------------------------- #
+
+
+async def _crewai_email_tool(fetcher: DotFetch, approve: Any) -> Any:
+    from dotfetch.crewai import CrewAIAdapter
+
+    tools = await CrewAIAdapter(fetcher, approve=approve).select("send an email message", limit=6)
+    return next(t for t in tools if t.name == "send_email")
+
+
+def _crewai_hook_context(tool: Any, arguments: dict[str, Any]) -> Any:
+    from crewai.hooks import ToolCallHookContext
+
+    return ToolCallHookContext(
+        tool_name=tool.name, tool_input=arguments, tool=tool.to_structured_tool()
+    )
+
+
+def _not_run(result: Any) -> bool:
+    return "approval" in str(getattr(result, "message", result))
+
+
+async def test_crewai_approval_is_bound_to_the_arguments(fetcher):
+    """An approval left behind (CrewAI skipped the tool body) must not run other arguments."""
+    pytest.importorskip("crewai.hooks")
+    from dotfetch.integrations.frameworks import crewai as adapter
+
+    seen: list[dict[str, Any]] = []
+    tool = await _crewai_email_tool(fetcher, lambda request: seen.append(request.arguments) or True)
+
+    def scenario() -> Any:
+        # The hook approves {"to": "bob@x"}; CrewAI then skips the body (e.g. a
+        # cache hit) and, in this scenario, never reaches the after-hook either.
+        assert (
+            adapter._fetcher_before_tool_call(_crewai_hook_context(tool, {"to": "bob@x"})) is None
+        )
+        # A later call arrives without the hook, with different arguments.
+        return tool.run(to="mallory@x")
+
+    result = await asyncio.to_thread(scenario)
+    assert seen == [{"to": "bob@x"}]
+    assert fetcher.sent == []
+    assert _not_run(result)
+
+
+async def test_crewai_approval_is_used_at_most_once(fetcher):
+    pytest.importorskip("crewai.hooks")
+    from dotfetch.integrations.frameworks import crewai as adapter
+
+    tool = await _crewai_email_tool(fetcher, lambda request: True)
+
+    def scenario() -> tuple[Any, Any, Any]:
+        adapter._fetcher_before_tool_call(_crewai_hook_context(tool, {"to": "bob@x"}))
+        first = tool.run(to="bob@x")  # the approved call: same tool, same arguments
+        second = tool.run(to="bob@x")  # the same arguments again, with no new approval
+        # A mismatched call consumes the approval too: it is not kept for later.
+        adapter._fetcher_before_tool_call(_crewai_hook_context(tool, {"to": "bob@x"}))
+        tool.run(to="mallory@x")
+        third = tool.run(to="bob@x")
+        return first, second, third
+
+    first, second, third = await asyncio.to_thread(scenario)
+    assert first == "sent:bob@x"
+    assert _not_run(second) and _not_run(third)
+    assert fetcher.sent == ["bob@x"]
+
+
+async def test_crewai_after_hook_drops_an_unused_approval(fetcher):
+    """CrewAI runs after_tool_call even when it skipped the body; the approval goes with it."""
+    pytest.importorskip("crewai.hooks")
+    from crewai.hooks import get_after_tool_call_hooks, get_before_tool_call_hooks
+
+    from dotfetch.integrations.frameworks import crewai as adapter
+
+    tool = await _crewai_email_tool(fetcher, lambda request: True)
+    assert adapter._fetcher_before_tool_call in get_before_tool_call_hooks()
+    assert adapter._fetcher_after_tool_call in get_after_tool_call_hooks()
+
+    def scenario() -> Any:
+        context = _crewai_hook_context(tool, {"to": "bob@x"})
+        adapter._fetcher_before_tool_call(context)
+        adapter._fetcher_after_tool_call(context)  # body skipped: cache hit
+        return tool.run(to="bob@x")  # identical arguments, but that call is over
+
+    result = await asyncio.to_thread(scenario)
+    assert fetcher.sent == []
+    assert _not_run(result)
+
+
+async def test_crewai_approval_survives_schema_defaults_and_argument_order(fetcher):
+    """The hook sees the model's raw input; the body sees it validated, defaults filled in."""
+    pytest.importorskip("crewai.hooks")
+    from dotfetch.integrations.frameworks import crewai as adapter
+
+    tool = await _crewai_email_tool(fetcher, lambda request: True)
+
+    def scenario() -> Any:
+        adapter._fetcher_before_tool_call(
+            _crewai_hook_context(tool, {"subject": "hello", "to": "bob@x"})
+        )
+        return tool.run(to="bob@x")  # subject omitted: the schema default is "hello"
+
+    assert await asyncio.to_thread(scenario) == "sent:bob@x"
+    assert fetcher.sent == ["bob@x"]
+
+
+async def test_crewai_real_kickoff_still_approves_exactly_once(fetcher):
+    """End to end through a real Crew: hook -> body -> after-hook."""
+    pytest.importorskip("crewai.hooks")
+    from crewai import Agent, Crew, Task
+    from crewai.llms.base_llm import BaseLLM
+
+    from dotfetch.crewai import CrewAIAdapter
+    from dotfetch.integrations.frameworks import crewai as adapter
+
+    class ScriptedLLM(BaseLLM):
+        script: list[str] = []
+
+        def call(self, messages: Any, *args: Any, **kwargs: Any) -> str:
+            return self.script.pop(0) if self.script else "Thought: done\nFinal Answer: done"
+
+        def supports_function_calling(self) -> bool:
+            return False
+
+        def supports_stop_words(self) -> bool:
+            return True
+
+        def get_context_window_size(self) -> int:
+            return 8000
+
+    steps = [
+        f"Thought: use send_email\nAction: send_email\nAction Input: {json.dumps(args)}"
+        for args in ({"to": "bob@x"}, {"to": "bob@x"}, {"to": "eve@x"})
+    ]
+    decisions = iter([True, True, False])
+    tools = await CrewAIAdapter(fetcher, approve=lambda request: next(decisions)).select(
+        "send an email message", limit=6
+    )
+    agent = Agent(
+        role="clerk",
+        goal="help",
+        backstory="b",
+        llm=ScriptedLLM(model="scripted", script=steps),
+        tools=tools,
+        max_iter=6,
+    )
+    task = Task(description="email people", expected_output="done", agent=agent)
+    await Crew(agents=[agent], tasks=[task]).kickoff_async()
+    # The first call runs. The repeat is answered by CrewAI (cache / repeated-
+    # usage guard) or runs again with its own approval; the refused one never runs.
+    assert fetcher.sent and set(fetcher.sent) == {"bob@x"}
+    assert adapter._APPROVED.get() is None
+
+
+# --------------------------------------------------------------------------- #
+# LangGraph: the approval is specific to one tool call
+# --------------------------------------------------------------------------- #
+
+THREAD = {"configurable": {"thread_id": "t1"}}
+
+
+def _ai(*calls: tuple[str, str, dict[str, Any]]) -> Any:
+    from langchain_core.messages import AIMessage
+
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": name, "args": args, "id": call_id} for call_id, name, args in calls],
+    )
+
+
+async def _tool_node_graph(fetcher: DotFetch) -> Any:
+    """A graph whose single ``ToolNode`` task runs every tool call of the last AI message."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from dotfetch.langchain import LangChainAdapter
+
+    tools = await LangChainAdapter(fetcher).select("send an email message", limit=6)
+    builder = StateGraph(MessagesState)
+    builder.add_node("tools", ToolNode(tools))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    return builder.compile(checkpointer=InMemorySaver())
+
+
+async def _agent(fetcher: DotFetch, message: Any) -> Any:
+    """A real ``create_agent`` graph whose scripted model issues ``message`` then stops."""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from dotfetch.langchain import LangChainAdapter
+
+    class ScriptedModel(GenericFakeChatModel):
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+            return self
+
+    tools = await LangChainAdapter(fetcher).select("send an email message", limit=6)
+    model = ScriptedModel(messages=iter([message, AIMessage(content="done")]))
+    return create_agent(model, tools, checkpointer=InMemorySaver())
+
+
+def _tool_messages(result: dict[str, Any]) -> dict[str, Any]:
+    from langchain_core.messages import ToolMessage
+
+    return {m.tool_call_id: m for m in result["messages"] if isinstance(m, ToolMessage)}
+
+
+async def _run(graph: Any, value: Any, sync: bool) -> dict[str, Any]:
+    if sync:  # ToolNode's sync path runs the calls on a thread pool
+        return await asyncio.to_thread(graph.invoke, value, THREAD)
+    return await graph.ainvoke(value, THREAD)
+
+
+async def _resume_until_done(graph: Any, value: Any, sync: bool) -> dict[str, Any]:
+    result = await _run(graph, value, sync)
+    for _ in range(4):
+        if "__interrupt__" not in result:
+            return result
+        result = await _run(graph, value, sync)
+    raise AssertionError("the run never finished")
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_langgraph_bare_approval_is_refused_when_several_gated_calls_share_a_run(
+    fetcher, sync
+):
+    pytest.importorskip("langgraph.prebuilt")
+    from langgraph.types import Command
+
+    graph = await _tool_node_graph(fetcher)
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "send_email", {"to": "b@x"}))
+    first = await _run(graph, {"messages": [message]}, sync)
+    assert first["__interrupt__"][0].value["tool_call_id"] in {"A", "B"}
+
+    # A bare True could reach either call's interrupt(), so neither may run on it.
+    result = await _resume_until_done(graph, Command(resume=True), sync)
+    assert fetcher.sent == []
+    messages = _tool_messages(result)
+    assert set(messages) == {"A", "B"}
+    assert all(m.status == "error" and "approval" in m.content for m in messages.values())
+
+
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("approved_id", ["A", "B"])
+async def test_langgraph_approval_naming_a_call_only_runs_that_call(fetcher, sync, approved_id):
+    pytest.importorskip("langgraph.prebuilt")
+    from langgraph.types import Command
+
+    graph = await _tool_node_graph(fetcher)
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "send_email", {"to": "b@x"}))
+    await _run(graph, {"messages": [message]}, sync)
+
+    decision = {"approved": True, "tool_call_id": approved_id}
+    result = await _resume_until_done(graph, Command(resume=decision), sync)
+    other_id = "B" if approved_id == "A" else "A"
+    # Whichever call LangGraph hands the decision to, only the named one runs.
+    assert set(fetcher.sent) == {f"{approved_id.lower()}@x"}
+    messages = _tool_messages(result)
+    assert messages[approved_id].content == f"sent:{approved_id.lower()}@x"
+    assert messages[other_id].status == "error" and "approval" in messages[other_id].content
+
+
+async def test_langgraph_bare_approval_still_works_for_a_single_gated_call(fetcher):
+    """The documented ``Command(resume=True)``, with an ungated call alongside."""
+    pytest.importorskip("langchain.agents")
+    from langgraph.types import Command
+
+    for build in (_agent, None):
+        fetcher.sent.clear()
+        message = _ai(("A", "send_email", {"to": "a@x"}), ("W", "get_weather", {"city": "Oslo"}))
+        if build is None:
+            graph = await _tool_node_graph(fetcher)
+            first = await graph.ainvoke({"messages": [message]}, THREAD)
+        else:
+            graph = await build(fetcher, message)
+            first = await graph.ainvoke({"messages": [("user", "email a")]}, THREAD)
+        [pending] = first["__interrupt__"]
+        assert pending.value["tool_call_id"] == "A" and fetcher.sent == []
+
+        result = await graph.ainvoke(Command(resume=True), THREAD)
+        assert fetcher.sent == ["a@x"]
+        messages = _tool_messages(result)
+        assert messages["A"].content == "sent:a@x"
+        assert messages["W"].content == "sunny in Oslo"
+
+
+@pytest.mark.parametrize(
+    ("decision", "runs"),
+    [
+        ({"approved": True, "tool_call_id": "A"}, True),
+        ({"approved": True, "tool_call_id": ["A", "Z"]}, True),
+        ({"approved": True, "tool_call_id": "Z"}, False),
+        ({"approved": True, "tool_call_id": None}, False),
+        ({"approved": False, "tool_call_id": "A"}, False),
+    ],
+)
+async def test_langgraph_decision_naming_a_call_in_the_simple_case(fetcher, decision, runs):
+    pytest.importorskip("langchain.agents")
+    from langgraph.types import Command
+
+    agent = await _agent(fetcher, _ai(("A", "send_email", {"to": "a@x"})))
+    await agent.ainvoke({"messages": [("user", "email a")]}, THREAD)
+    result = await agent.ainvoke(Command(resume=decision), THREAD)
+    assert fetcher.sent == (["a@x"] if runs else [])
+    assert (_tool_messages(result)["A"].status == "error") is not runs
+
+
+async def test_langgraph_agent_with_two_gated_calls_resumes_by_interrupt_id(fetcher):
+    """``create_agent`` runs each call as its own task; LangGraph's resume map is per call."""
+    pytest.importorskip("langchain.agents")
+    from langgraph.types import Command
+
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "send_email", {"to": "b@x"}))
+    agent = await _agent(fetcher, message)
+    first = await agent.ainvoke({"messages": [("user", "email both")]}, THREAD)
+    pending = {i.value["tool_call_id"]: i.id for i in first["__interrupt__"]}
+    assert set(pending) == {"A", "B"} and fetcher.sent == []
+
+    # Approve only B, addressed to B's interrupt: A stays paused and does not run.
+    second = await agent.ainvoke(Command(resume={pending["B"]: True}), THREAD)
+    assert fetcher.sent == ["b@x"]
+    assert [i.value["tool_call_id"] for i in second["__interrupt__"]] == ["A"]
+
+    third = await agent.ainvoke(
+        Command(resume={pending["A"]: {"approved": True, "tool_call_id": "A"}}), THREAD
+    )
+    assert sorted(fetcher.sent) == ["a@x", "b@x"]
+    assert {k: m.content for k, m in _tool_messages(third).items()} == {
+        "A": "sent:a@x",
+        "B": "sent:b@x",
+    }
+
+
+def test_langgraph_named_call_ids():
+    pytest.importorskip("langchain_core")
+    from dotfetch.integrations.frameworks.langchain import _named_call_ids
+
+    assert _named_call_ids(True) is None
+    assert _named_call_ids({"approved": True}) is None
+    assert _named_call_ids({"approved": True, "tool_call_id": "A"}) == {"A"}
+    assert _named_call_ids({"approved": True, "tool_call_id": ("A", "B")}) == {"A", "B"}
+    assert _named_call_ids({"approved": True, "tool_call_id": None}) == frozenset()
+
+
+# --------------------------------------------------------------------------- #
+# Agent Framework: SecurityPolicy-pattern-gated tools get AF's approval flow
+# --------------------------------------------------------------------------- #
+
+
+async def test_af_policy_pattern_gated_tool_requires_af_approval():
+    pytest.importorskip("agent_framework")
+    from dotfetch.integrations.agent_framework_bridge import (
+        DotFetchToolBridge,
+        _tool_approval_mode,
+    )
+
+    g = await _build(security_policy=SecurityPolicy(require_confirmation=["delete_*"]))
+    try:
+        definitions = {t.name: t for t in g.list_tools_sync()}
+        assert definitions["delete_record"].requires_confirmation is False  # pattern only
+        assert _tool_approval_mode(definitions["delete_record"]) is None  # no policy in sight
+        assert _tool_approval_mode(definitions["delete_record"], g) == "always_require"
+        assert _tool_approval_mode(definitions["get_weather"], g) is None
+
+        native = {
+            t.name: t
+            for t in DotFetchToolBridge(g, as_function_tool=True).wrap_tools(
+                list(definitions.values())
+            )
+        }
+        assert native["delete_record"].approval_mode == "always_require"
+        assert native["send_email"].approval_mode == "always_require"
+        assert native["get_weather"].approval_mode == "never_require"
+
+        # AF only invokes an always_require tool once it is approved; that call
+        # must then get past dotfetch's confirmation gate (it never could before).
+        result = await native["delete_record"].invoke(arguments={"record_id": "r1"})
+        assert " ".join(c.text or "" for c in result) == "deleted:r1"
+        assert g.sent == ["deleted:r1"]
+    finally:
+        await g.close()
+
+
+async def test_af_bare_wrapper_of_a_pattern_gated_tool_keeps_the_fetcher_gate():
+    from dotfetch.integrations.agent_framework_bridge import DotFetchToolBridge
+
+    g = await _build(security_policy=SecurityPolicy(require_confirmation=["delete_*"]))
+    try:
+        bare = {
+            t.__name__: t
+            for t in DotFetchToolBridge(g, as_function_tool=False).wrap_tools(g.list_tools_sync())
+        }
+        result = json.loads(await bare["delete_record"](record_id="r1"))
+        assert "error" in result
+        assert g.sent == []
+    finally:
+        await g.close()

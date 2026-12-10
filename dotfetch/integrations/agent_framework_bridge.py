@@ -404,14 +404,24 @@ def _try_import_af_tool() -> Any | None:
         return None
 
 
-def _tool_approval_mode(tool_def: ToolDefinition) -> str | None:
+def _tool_approval_mode(tool_def: ToolDefinition, fetcher: DotFetch | None = None) -> str | None:
     """Map confirmation requirements and capabilities to AF ``approval_mode``.
 
     Destructive / sensitive capabilities elevate the tool to
     ``"always_require"`` so AF pauses for human approval before invocation.
     Everything else returns ``None`` (AF defaults to ``"never_require"``).
+
+    Args:
+        tool_def: The tool being wrapped.
+        fetcher: The registry that will execute it. When given, a tool gated
+            only by its ``SecurityPolicy(require_confirmation=[...])`` pattern
+            (see :meth:`DotFetch.requires_confirmation`) is ``"always_require"``
+            too; otherwise dotfetch's gate would stop every call with no way
+            for AF to approve one.
     """
     if tool_def.requires_confirmation:
+        return "always_require"
+    if fetcher is not None and fetcher.requires_confirmation(tool_def):
         return "always_require"
     caps = set(tool_def.capabilities)
     if caps & _APPROVAL_REQUIRED_CAPS:
@@ -423,6 +433,7 @@ def _maybe_wrap_as_function_tool(
     wrapper: Any,
     tool_def: ToolDefinition,
     as_function_tool: bool | None,
+    fetcher: DotFetch | None = None,
 ) -> Any:
     """Optionally upgrade a bare callable to a real AF ``FunctionTool``.
 
@@ -448,7 +459,7 @@ def _maybe_wrap_as_function_tool(
     tool_kwargs: dict[str, Any] = {
         "name": wrapper.__name__,
         "description": tool_def.description,
-        "approval_mode": _tool_approval_mode(tool_def),
+        "approval_mode": _tool_approval_mode(tool_def, fetcher),
     }
     # Pass the dotfetch JSON schema straight through when the installed AF
     # supports it (``agent_framework.tool(schema=...)`` exists across the
@@ -525,7 +536,7 @@ def _build_callable_for_tool(
     native_approval = (
         as_function_tool is not False
         and _try_import_af_tool() is not None
-        and _tool_approval_mode(tool_def) == "always_require"
+        and _tool_approval_mode(tool_def, fetcher) == "always_require"
     )
 
     async def _wrapper(*args: Any, **kwargs: Any) -> str:
@@ -539,10 +550,15 @@ def _build_callable_for_tool(
             if aliases:
                 arguments = {aliases.get(key, key): value for key, value in arguments.items()}
             # AF's invocation layer owns approval for native FunctionTools and
-            # only invokes them after approval. Its no-middleware path does not
-            # pass approval_response metadata, so metadata cannot be the signal.
-            # Direct FunctionTool.invoke calls are trusted host execution under
-            # AF's own contract. Bare wrappers keep dotfetch's confirmation gate.
+            # only invokes them after approval (this covers tools gated by a
+            # SecurityPolicy pattern as well as by their own flag). AF gives
+            # the function no dependable sign of that approval: only its
+            # middleware path sets ``metadata["approval_response"]`` on the
+            # FunctionInvocationContext; with no function middleware an
+            # approved call arrives exactly like a direct ``invoke``. So the
+            # approval cannot be made conditional on one, and direct
+            # FunctionTool.invoke calls are trusted host execution under AF's
+            # own contract. Bare wrappers keep dotfetch's confirmation gate.
             result = await spec._ainvoke(arguments, confirmation_approved=native_approval)
         except ToolExecutionError as exc:
             error_text = exc.error or "tool execution failed (no error message)"
@@ -558,7 +574,7 @@ def _build_callable_for_tool(
     _wrapper.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]
     _wrapper.__name__ = _wrapper.__qualname__ = spec.native_name
     _wrapper.__doc__ = tool_def.description
-    return _maybe_wrap_as_function_tool(_wrapper, tool_def, as_function_tool)
+    return _maybe_wrap_as_function_tool(_wrapper, tool_def, as_function_tool, fetcher)
 
 
 def _cache_key(tool_def: ToolDefinition) -> str:

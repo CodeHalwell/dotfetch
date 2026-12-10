@@ -2094,46 +2094,47 @@ class DotFetch:
             overrides["timeout_ms"] = timeout_ms
         if retry_count is not None:
             overrides["retry_count"] = retry_count
-        calls = [adapter.to_tool_call(p, **overrides) for p in payloads]
+        # One call the model got wrong must not cost it the others: a name
+        # ``ToolCall`` rejects (a newline in it, say) is answered with an
+        # error for that call alone, like any other failed call.
+        calls: list[ToolCall | None] = []
+        for payload in payloads:
+            try:
+                calls.append(adapter.to_tool_call(payload, **overrides))
+            except ValueError:
+                calls.append(None)
 
         # The registry must be current before names are resolved against it.
         await self._ensure_initialized()
         await self.ensure_synced()
         offered = _offered_tool_names(tools) if tools is not None else None
-        scoped = [self._scope_tool_call(call, offered, namespaces) for call in calls]
+        scoped: list[tuple[ToolCall | None, str | None]] = [
+            (None, "Invalid tool call: the tool name is not a valid tool name.")
+            if call is None
+            else self._scope_tool_call(call, offered, namespaces)
+            for call in calls
+        ]
 
-        async def run(call: ToolCall, refusal: str | None) -> ToolResult:
-            if refusal is None:
-                return await self.execute(call)
-            now = datetime.now(timezone.utc)
-            return ToolResult(
-                tool_name=call.tool_name,
-                status=ExecutionStatus.PERMISSION_DENIED,
-                error=refusal,
-                error_type="PermissionDeniedError",
-                queued_at=now,
-                completed_at=now,
-                trace_id=call.trace_id or str(uuid.uuid4()),
-                span_id=str(uuid.uuid4())[:16],
-            )
+        async def run(call: ToolCall | None, refusal: str | None) -> tuple[bool, Any]:
+            """Returns ``(is_error, content)`` for one call."""
+            if call is None or refusal is not None:
+                return True, f"Error: {refusal}"
+            result = await self.execute(call)
+            if result.status != ExecutionStatus.SUCCESS:
+                return True, f"Error: {result.error}"
+            return False, result.result
 
-        if parallel and len(calls) > 1:
-            results = await asyncio.gather(*(run(call, refusal) for call, refusal in scoped))
+        if parallel and len(scoped) > 1:
+            outcomes = await asyncio.gather(*(run(call, refusal) for call, refusal in scoped))
         else:
-            results = [await run(call, refusal) for call, refusal in scoped]
+            outcomes = [await run(call, refusal) for call, refusal in scoped]
 
-        formatted: list[dict[str, Any]] = []
-        for payload, result in zip(payloads, results):
-            is_error = result.status != ExecutionStatus.SUCCESS
-            formatted.append(
-                adapter.format_tool_result(
-                    payload.tool_name,
-                    f"Error: {result.error}" if is_error else result.result,
-                    payload.tool_call_id,
-                    is_error=is_error,
-                )
+        return [
+            adapter.format_tool_result(
+                payload.tool_name, content, payload.tool_call_id, is_error=is_error
             )
-        return formatted
+            for payload, (is_error, content) in zip(payloads, outcomes)
+        ]
 
     def _scope_tool_call(
         self,

@@ -44,6 +44,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool
 
+from dotfetch.schema.mcp import warn_if_mcp_sdk_vulnerable
 from dotfetch.schema.query import ConversationContext, ToolQuery
 from dotfetch.servers.guard import (
     is_loopback_host,
@@ -414,6 +415,7 @@ def _guard_for_bind(
     A wider bind has no safe default (the legitimate hostnames are the
     deployment's own), so it is left unprotected with a warning.
     """
+    warn_if_mcp_sdk_vulnerable()
     if allowed_hosts or allowed_origins:
         return allowed_hosts, allowed_origins
     if is_loopback_host(host):
