@@ -19,7 +19,13 @@ from dotfetch.schema.tool import ToolDefinition
 
 
 class TestQuickStart:
-    """Tests for DotFetch.quick_start() convenience method."""
+    """Tests for DotFetch.quick_start() convenience method.
+
+    Tests about registration, search and execution pass ``embedder="simple"``:
+    with every extra installed, "auto" picks a model that is downloaded from
+    Hugging Face, which made these unit tests depend on the network (and hang
+    on Windows CI). Embedder selection has its own tests here.
+    """
 
     @pytest.mark.asyncio
     async def test_quick_start_auto_embedder(self):
@@ -46,7 +52,7 @@ class TestQuickStart:
     @pytest.mark.asyncio
     async def test_quick_start_with_tool_registration(self):
         """Test quick_start works with tool registration and sync."""
-        fetcher = DotFetch.quick_start()
+        fetcher = DotFetch.quick_start(embedder="simple")
 
         @fetcher.register
         def test_tool(x: int) -> int:
@@ -65,7 +71,7 @@ class TestSearchAndExecute:
     @pytest.mark.asyncio
     async def test_search_and_execute_basic(self):
         """Test basic search and execute functionality."""
-        fetcher = DotFetch.quick_start()
+        fetcher = DotFetch.quick_start(embedder="simple")
 
         @fetcher.register
         def calculate_tax(amount: float) -> float:
@@ -84,7 +90,7 @@ class TestSearchAndExecute:
     @pytest.mark.asyncio
     async def test_search_and_execute_no_tools_found(self):
         """Test search_and_execute raises error when no tools match."""
-        fetcher = DotFetch.quick_start()
+        fetcher = DotFetch.quick_start(embedder="simple")
 
         @fetcher.register
         def unrelated_tool(x: int) -> int:
@@ -101,7 +107,7 @@ class TestSearchAndExecute:
     @pytest.mark.asyncio
     async def test_search_and_execute_with_namespace(self):
         """Test search_and_execute respects tool namespace."""
-        fetcher = DotFetch.quick_start()
+        fetcher = DotFetch.quick_start(embedder="simple")
 
         @fetcher.register(namespace="default")
         def multiply(x: int, y: int) -> int:
@@ -123,7 +129,7 @@ class TestDefaultDotFetchDecorator:
     @pytest.mark.asyncio
     async def test_set_default_fetcher(self):
         """Test setting and using default fetcher."""
-        fetcher = DotFetch.quick_start()
+        fetcher = DotFetch.quick_start(embedder="simple")
 
         @fetcher.register
         def get_weather(city: str) -> str:
@@ -160,7 +166,7 @@ class TestDefaultDotFetchDecorator:
     @pytest.mark.asyncio
     async def test_decorator_with_explicit_fetcher_still_works(self):
         """Test decorator still works with explicit fetcher parameter."""
-        fetcher = DotFetch.quick_start()
+        fetcher = DotFetch.quick_start(embedder="simple")
 
         @fetcher.register
         def test_tool() -> str:

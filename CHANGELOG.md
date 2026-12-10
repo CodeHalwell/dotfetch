@@ -152,6 +152,24 @@ docs site's base path and the shim's message now use the new addresses.
 
 ### Fixed
 
+- `PGVectorStore` searches no longer come back short or empty. The store built
+  an IVFFlat index with 100 lists while its table was still empty. IVFFlat
+  fixes its clusters at build time, so every tool synced afterwards sat in
+  untrained lists, and a search, which probes one list, often found nothing.
+  - The store now builds an HNSW index, which needs no training. On
+    `initialize()` it drops an IVFFlat index named `<table>_embedding_idx`
+    (including one you built yourself) and rebuilds it as HNSW. The rebuild
+    happens once and takes longer on a large table.
+  - Each search raises `hnsw.ef_search` to its limit (HNSW otherwise returns
+    at most 40 rows).
+  - A namespace-filtered search keeps scanning with `hnsw.iterative_scan` on
+    pgvector 0.8 or later (up to `hnsw.max_scan_tuples`, 20,000 rows by
+    default). On 0.5 to 0.7 it reads every row instead, which is quick at
+    tool-catalogue sizes.
+  - HNSW needs pgvector 0.5.0 and at most 2,000 dimensions. Outside that, no
+    index is built and searches are exact.
+  - Setup runs under PostgreSQL advisory locks, so several processes calling
+    `initialize()` at once no longer fail creating the same table or index.
 - LangChain/LangGraph: a tool call no longer runs twice when one `ToolNode`
   step holds several confirmation-gated calls approved over successive
   resumes. LangGraph re-runs the whole node on each resume and discards what

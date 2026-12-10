@@ -12,7 +12,11 @@ storage-agnostic.
   rapid iteration.
 - `lancedb.py`: LanceDB-backed store with local persistence and namespace isolation.
 - `remote.py`: Wrappers for Chroma, PGVector, and Qdrant so you can point dotfetch at existing
-  hosted or self-managed vector databases.
+  hosted or self-managed vector databases. `PGVectorStore` indexes embeddings with HNSW
+  (pgvector 0.5.0 or later, up to 2,000 dimensions; otherwise searches are exact) and
+  replaces an IVFFlat index left by an older version when it initialises (a one-time
+  rebuild). On pgvector 0.5 to 0.7, a namespace-filtered search reads every row; 0.8 and
+  later keep using the index.
 
 ## Picking a backend
 
