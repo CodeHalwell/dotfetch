@@ -98,8 +98,15 @@ class NomicEmbedder(SentenceTransformersEmbedder):
         self._task_prefix = self.TASK_PREFIXES[task_type]
 
     def get_embedder_id(self) -> str:
-        """Model, dimension and task type: a change to any of them invalidates stored vectors."""
-        return f"{self._model_name}:{self._configured_dimension}:{self._task_type}"
+        """Model, dimension, task type and pinned revision.
+
+        A change to any of them invalidates stored vectors. The revision is
+        appended only when one is set, so ids from before ``revision`` existed
+        are unchanged.
+        """
+        base = f"{self._model_name}:{self._configured_dimension}:{self._task_type}"
+        revision = self._model_kwargs.get("revision")
+        return f"{base}@{revision}" if revision else base
 
     async def embed_batch(
         self,

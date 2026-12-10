@@ -725,6 +725,10 @@ class TestLowSeverityHardening:
             model="someone-else/embedder", trust_remote_code=True, revision="abc123"
         )
         assert pinned._model_kwargs == {"trust_remote_code": True, "revision": "abc123"}
+        # A different revision is different weights: it must not share cached vectors.
+        assert pinned.get_embedder_id() != other.get_embedder_id()
+        assert pinned.get_embedder_id().endswith("@abc123")
+        assert "@" not in NomicEmbedder().get_embedder_id()
 
     async def test_cached_embedder_is_private_and_bounds_queries(self, tmp_path) -> None:
         import os
