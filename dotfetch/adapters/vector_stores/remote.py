@@ -58,6 +58,33 @@ def _pg_namespace_clause(namespace: Any, param_index: int) -> tuple[str, Any]:
     return f"WHERE namespace = ${param_index}", namespace
 
 
+# pgvector's HNSW limits: the most dimensions a ``vector`` index can hold, and
+# the default and largest ``hnsw.ef_search``.
+_HNSW_MAX_DIMENSIONS = 2000
+_HNSW_DEFAULT_EF_SEARCH = 40
+_HNSW_MAX_EF_SEARCH = 1000
+
+
+def _parse_version(version: str | None) -> tuple[int, int, int]:
+    """Parse an extension version such as ``0.8.0`` into a comparable tuple.
+
+    Missing or unreadable parts count as 0, so an unknown version compares
+    as old and gets the conservative behaviour.
+    """
+    parts: list[int] = []
+    for piece in (version or "").split(".")[:3]:
+        digits = re.match(r"\d+", piece)
+        parts.append(int(digits.group()) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return parts[0], parts[1], parts[2]
+
+
+def _pg_identifier(name: str) -> str:
+    """Return ``name`` as PostgreSQL stores it: truncated to 63 bytes."""
+    return name.encode()[:63].decode(errors="ignore")
+
+
 def _selects_nothing(namespace: Any) -> bool:
     """Whether a namespace filter is an empty list, which selects nothing.
 
@@ -981,6 +1008,12 @@ class PGVectorStore:
     Uses asyncpg for async PostgreSQL operations with pgvector extension.
     """
 
+    # Set by initialize() from the installed pgvector version: whether an HNSW
+    # index exists, and whether pgvector (0.8+) can keep scanning it past
+    # ``hnsw.ef_search`` rows when a filter removes some.
+    _hnsw = False
+    _iterative_scan = False
+
     def __init__(
         self,
         url: str,
@@ -1076,13 +1109,7 @@ class PGVectorStore:
                 )
             """)
 
-            # Create IVFFlat index for fast vector search
-            await conn.execute(f"""
-                CREATE INDEX IF NOT EXISTS "{self._table_name}_embedding_idx"
-                ON "{self._table_name}"
-                USING ivfflat (embedding vector_cosine_ops)
-                WITH (lists = 100)
-            """)
+            await self._ensure_vector_index(conn)
 
             # Create namespace index for filtering
             await conn.execute(f"""
@@ -1092,6 +1119,77 @@ class PGVectorStore:
 
         self._initialized = True
         logger.info(f"Initialized PGVector table: {self._table_name}")
+
+    async def _ensure_vector_index(self, conn: Any) -> None:
+        """Create the approximate-nearest-neighbour index on ``embedding``.
+
+        Earlier versions built an IVFFlat index with ``lists = 100`` here, on a
+        table that is always empty at this point. IVFFlat picks its cluster
+        centres when the index is built, so every vector added later landed
+        in lists trained on nothing, and a search, which probes one list by
+        default, returned few results or none. HNSW needs no training and
+        keeps its recall as rows are added, so it replaces IVFFlat, and an
+        IVFFlat index left by an older version is dropped and rebuilt.
+
+        HNSW needs pgvector 0.5.0 and indexes at most 2,000 dimensions. Below
+        that version, or above that size, no index is built and searches are
+        exact, which is correct and quick enough for a tool catalogue.
+        """
+        version = await conn.fetchval(
+            "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+        )
+        parsed = _parse_version(version)
+        index_name = _pg_identifier(f"{self._table_name}_embedding_idx")
+        indexdef = await conn.fetchval(
+            "SELECT indexdef FROM pg_indexes "
+            "WHERE schemaname = current_schema() AND indexname = $1",
+            index_name,
+        )
+        if indexdef is not None and "ivfflat" in indexdef.lower():
+            logger.info(
+                "Replacing the IVFFlat index on %s with HNSW (IVFFlat built on an "
+                "empty table loses recall)",
+                self._table_name,
+            )
+            await conn.execute(f'DROP INDEX IF EXISTS "{index_name}"')
+            indexdef = None
+
+        self._iterative_scan = parsed >= (0, 8, 0)
+        if parsed < (0, 5, 0) or self._dimension > _HNSW_MAX_DIMENSIONS:
+            self._hnsw = False
+            if indexdef is None:
+                logger.info(
+                    "No vector index on %s (pgvector %s, %d dimensions); searches are exact",
+                    self._table_name,
+                    version,
+                    self._dimension,
+                )
+            return
+
+        await conn.execute(f"""
+            CREATE INDEX IF NOT EXISTS "{index_name}"
+            ON "{self._table_name}"
+            USING hnsw (embedding vector_cosine_ops)
+        """)
+        self._hnsw = True
+
+    async def _set_search_options(self, conn: Any, size: int, filtered: bool) -> None:
+        """Size the HNSW search for one query, inside its transaction.
+
+        An HNSW scan returns at most ``hnsw.ef_search`` rows (40 by default)
+        before the ``WHERE`` clause is applied, so a larger ``LIMIT`` or a
+        namespace filter could come back short. ``ef_search`` is raised to the
+        request size, and a filtered query keeps scanning (pgvector 0.8+) or,
+        on older versions, skips the index for an exact scan.
+        """
+        if not self._hnsw:
+            return
+        ef_search = min(_HNSW_MAX_EF_SEARCH, max(_HNSW_DEFAULT_EF_SEARCH, size))
+        await conn.execute(f"SET LOCAL hnsw.ef_search = {int(ef_search)}")
+        if self._iterative_scan:
+            await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+        elif filtered or size > _HNSW_MAX_EF_SEARCH:
+            await conn.execute("SET LOCAL enable_indexscan = off")
 
     async def add_tools(
         self,
@@ -1182,7 +1280,8 @@ class PGVectorStore:
         embedding_str = json.dumps(query_vector)
 
         async def fetch(size: int) -> list[Any]:
-            async with self._pool.acquire() as conn:
+            async with self._pool.acquire() as conn, conn.transaction():
+                await self._set_search_options(conn, size, bool(namespace_clause))
                 rows = await conn.fetch(query, embedding_str, size, *namespace_params)
             out: list[Any] = []
             for row in rows:

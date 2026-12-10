@@ -150,6 +150,21 @@ repository redirect; links to the old documentation address,
 `codehalwell.github.io/Agent-Gantry`, do not. The package's project links, the
 docs site's base path and the shim's message now use the new addresses.
 
+### Fixed
+
+- `PGVectorStore` searches no longer come back short or empty. The store built
+  an IVFFlat index with 100 lists when it created its table, while the table
+  was still empty; IVFFlat fixes its clusters at build time, so every tool
+  synced afterwards sat in untrained lists, and a search, which probes one
+  list, often found nothing. The store now builds an HNSW index, which needs
+  no training, and on `initialize()` drops an IVFFlat index left by an earlier
+  version and rebuilds it as HNSW. Each search also raises `hnsw.ef_search` to
+  its limit (HNSW otherwise returns at most 40 rows), and a namespace-filtered
+  search keeps scanning with `hnsw.iterative_scan` on pgvector 0.8 or later,
+  or uses an exact scan on older versions, so a small namespace in a large
+  table is not missed. HNSW needs pgvector 0.5.0 and at most 2,000
+  dimensions; outside that, no index is built and searches are exact.
+
 ## [0.27.0] - 2026-11-25
 
 Agent-Gantry is now **dotfetch**. Behaviour, configuration shape and retrieval
