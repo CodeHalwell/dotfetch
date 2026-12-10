@@ -6,6 +6,7 @@ dependencies being installed.
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Sequence
 
 _LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
@@ -14,7 +15,14 @@ _LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
 def is_loopback_host(host: str) -> bool:
     """Whether ``host`` is a bind address only this machine can reach."""
     bare = host.strip().strip("[]").lower()
-    return bare in ("localhost", "::1") or bare.startswith("127.")
+    if bare == "localhost":
+        return True
+    # An IP literal, judged as an address. A hostname is never trusted for
+    # how it is spelt: ``127.example.com`` resolves wherever its owner says.
+    try:
+        return ipaddress.ip_address(bare).is_loopback
+    except ValueError:
+        return False
 
 
 def loopback_host_patterns() -> list[str]:

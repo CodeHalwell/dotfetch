@@ -853,3 +853,31 @@ class TestLowSeverityHardening:
                 "Adds numbers. <script>alert(1)</script>", "add", "calc"
             )
         assert "review it before trusting" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("host", "loopback"),
+    [
+        ("127.0.0.1", True),
+        ("127.8.9.1", True),
+        ("localhost", True),
+        ("::1", True),
+        ("[::1]", True),
+        ("127.agents.example.com", False),
+        ("127.0.0.1.example.com", False),
+        ("0.0.0.0", False),
+        ("192.168.1.10", False),
+        ("example.com", False),
+        ("", False),
+    ],
+)
+def test_loopback_is_judged_by_address_not_spelling(host: str, loopback: bool) -> None:
+    from dotfetch.servers.guard import is_loopback_host
+
+    assert is_loopback_host(host) is loopback
+
+
+def test_serve_a2a_requires_a_token_for_a_hostname_that_looks_like_loopback() -> None:
+    fetcher = DotFetch()
+    with pytest.raises(ValueError):
+        fetcher.serve_a2a(host="127.agents.example.com")
