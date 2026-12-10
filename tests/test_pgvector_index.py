@@ -25,9 +25,14 @@ class _FakeConn:
         self.executed: list[str] = []
 
     async def fetchval(self, query: str, *args: Any) -> Any:
-        if "pg_extension" in query:
-            return self.version
-        return self.indexdef
+        assert "pg_extension" in query
+        return self.version
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
+        assert "to_regclass($1)" in query
+        if self.indexdef is None:
+            return None
+        return {"indexdef": self.indexdef, "schema": "tenant_a"}
 
     async def execute(self, query: str, *args: Any) -> None:
         self.executed.append(" ".join(query.split()))
@@ -76,7 +81,7 @@ async def test_an_ivfflat_index_is_dropped_and_rebuilt() -> None:
         indexdef="CREATE INDEX tools_embedding_idx ON public.tools USING ivfflat (embedding)",
     )
     await store._ensure_vector_index(conn)
-    assert conn.executed[0] == 'DROP INDEX IF EXISTS "tools_embedding_idx"'
+    assert conn.executed[0] == 'DROP INDEX IF EXISTS "tenant_a"."tools_embedding_idx"'
     assert "USING hnsw" in conn.executed[1]
     assert store._hnsw and not store._iterative_scan
 
@@ -97,8 +102,17 @@ async def test_search_options_raise_ef_search_and_keep_scanning() -> None:
     conn = _FakeConn("0.8.0")
     await store._set_search_options(conn, size=150, filtered=True)
     assert conn.executed == [
-        "SET LOCAL hnsw.ef_search = 150",
-        "SET LOCAL hnsw.iterative_scan = strict_order",
+        "SET LOCAL hnsw.ef_search = 150; SET LOCAL hnsw.iterative_scan = strict_order"
+    ]
+
+    unfiltered = _FakeConn("0.8.0")
+    await store._set_search_options(unfiltered, size=10, filtered=False)
+    assert unfiltered.executed == ["SET LOCAL hnsw.ef_search = 40"]
+
+    huge = _FakeConn("0.8.0")
+    await store._set_search_options(huge, size=5000, filtered=False)
+    assert huge.executed == [
+        "SET LOCAL hnsw.ef_search = 1000; SET LOCAL hnsw.iterative_scan = strict_order"
     ]
 
 
@@ -107,14 +121,15 @@ async def test_search_options_skip_the_index_for_filters_on_old_pgvector() -> No
     store._hnsw, store._iterative_scan = True, False
     conn = _FakeConn("0.6.0")
     await store._set_search_options(conn, size=5, filtered=True)
-    assert conn.executed == [
-        "SET LOCAL hnsw.ef_search = 40",
-        "SET LOCAL enable_indexscan = off",
-    ]
+    assert conn.executed == ["SET LOCAL hnsw.ef_search = 40; SET LOCAL enable_indexscan = off"]
 
     unfiltered = _FakeConn("0.6.0")
     await store._set_search_options(unfiltered, size=5, filtered=False)
     assert unfiltered.executed == ["SET LOCAL hnsw.ef_search = 40"]
+
+    huge = _FakeConn("0.6.0")
+    await store._set_search_options(huge, size=5000, filtered=False)
+    assert huge.executed == ["SET LOCAL hnsw.ef_search = 1000; SET LOCAL enable_indexscan = off"]
 
 
 async def test_search_options_do_nothing_without_an_index() -> None:
@@ -122,3 +137,75 @@ async def test_search_options_do_nothing_without_an_index() -> None:
     conn = _FakeConn("0.4.0")
     await store._set_search_options(conn, size=500, filtered=True)
     assert conn.executed == []
+
+
+class _Transaction:
+    def __init__(self, conn: _SearchConn) -> None:
+        self.conn = conn
+
+    async def __aenter__(self) -> None:
+        self.conn.in_transaction = True
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        self.conn.in_transaction = False
+        return False
+
+
+class _SearchConn:
+    """Records whether settings and the query run inside one transaction."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.in_transaction = False
+        self.log: list[tuple[str, bool]] = []
+
+    def transaction(self) -> _Transaction:
+        return _Transaction(self)
+
+    async def execute(self, sql: str, *args: Any) -> None:
+        self.log.append((sql, self.in_transaction))
+
+    async def fetch(self, sql: str, embedding: str, size: int, *rest: Any) -> list[Any]:
+        self.log.append(("fetch", self.in_transaction))
+        return self.rows[:size]
+
+
+class _Acquire:
+    def __init__(self, conn: _SearchConn) -> None:
+        self.conn = conn
+
+    async def __aenter__(self) -> _SearchConn:
+        return self.conn
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        return False
+
+
+async def test_search_applies_settings_in_the_same_transaction_as_the_query() -> None:
+    """SET LOCAL only lasts to the end of its transaction, so the query must share it."""
+    import types
+
+    from dotfetch.schema.tool import ToolDefinition
+
+    tool = ToolDefinition(
+        name="lookup",
+        namespace="small",
+        description="Look something up",
+        parameters_schema={"type": "object", "properties": {}},
+    )
+    conn = _SearchConn([{"tool_json": tool.model_dump_json(), "similarity": 0.9}])
+    store = _store()
+    store._hnsw, store._iterative_scan = True, True
+    store._pool = types.SimpleNamespace(acquire=lambda: _Acquire(conn))
+
+    async def ready() -> None:
+        return None
+
+    store.initialize = ready  # type: ignore[method-assign]
+    results = await store.search([0.1] * 64, limit=3, filters={"namespace": ["small"]})
+
+    assert [t.name for t, _ in results] == ["lookup"]
+    assert conn.log == [
+        ("SET LOCAL hnsw.ef_search = 40; SET LOCAL hnsw.iterative_scan = strict_order", True),
+        ("fetch", True),
+    ]

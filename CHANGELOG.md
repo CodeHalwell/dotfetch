@@ -163,7 +163,11 @@ docs site's base path and the shim's message now use the new addresses.
   search keeps scanning with `hnsw.iterative_scan` on pgvector 0.8 or later,
   or uses an exact scan on older versions, so a small namespace in a large
   table is not missed. HNSW needs pgvector 0.5.0 and at most 2,000
-  dimensions; outside that, no index is built and searches are exact.
+  dimensions; outside that, no index is built and searches are exact. The
+  IVFFlat-to-HNSW rebuild happens once, during the first `initialize()` after
+  upgrading, and takes longer on a large table. On pgvector 0.5 to 0.7,
+  namespace-filtered searches read every row in the table, which is quick at
+  tool-catalogue sizes.
 
 ## [0.27.0] - 2026-11-25
 

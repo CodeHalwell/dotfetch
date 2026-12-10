@@ -1140,18 +1140,26 @@ class PGVectorStore:
         )
         parsed = _parse_version(version)
         index_name = _pg_identifier(f"{self._table_name}_embedding_idx")
-        indexdef = await conn.fetchval(
-            "SELECT indexdef FROM pg_indexes "
-            "WHERE schemaname = current_schema() AND indexname = $1",
+        # Look the index up through the table it belongs to, so it is found in
+        # whichever schema the search_path resolved the table to.
+        row = await conn.fetchrow(
+            "SELECT pg_get_indexdef(i.indexrelid) AS indexdef, n.nspname AS schema "
+            "FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE i.indrelid = to_regclass($1) AND c.relname = $2",
+            f'"{self._table_name}"',
             index_name,
         )
+        indexdef = row["indexdef"] if row is not None else None
         if indexdef is not None and "ivfflat" in indexdef.lower():
             logger.info(
                 "Replacing the IVFFlat index on %s with HNSW (IVFFlat built on an "
-                "empty table loses recall)",
+                "empty table loses recall); this rebuild runs once",
                 self._table_name,
             )
-            await conn.execute(f'DROP INDEX IF EXISTS "{index_name}"')
+            schema = row["schema"].replace('"', '""')
+            await conn.execute(f'DROP INDEX IF EXISTS "{schema}"."{index_name}"')
             indexdef = None
 
         self._iterative_scan = parsed >= (0, 8, 0)
@@ -1185,11 +1193,14 @@ class PGVectorStore:
         if not self._hnsw:
             return
         ef_search = min(_HNSW_MAX_EF_SEARCH, max(_HNSW_DEFAULT_EF_SEARCH, size))
-        await conn.execute(f"SET LOCAL hnsw.ef_search = {int(ef_search)}")
+        settings = [f"SET LOCAL hnsw.ef_search = {int(ef_search)}"]
         if self._iterative_scan:
-            await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+            if filtered or size > _HNSW_MAX_EF_SEARCH:
+                settings.append("SET LOCAL hnsw.iterative_scan = strict_order")
         elif filtered or size > _HNSW_MAX_EF_SEARCH:
-            await conn.execute("SET LOCAL enable_indexscan = off")
+            settings.append("SET LOCAL enable_indexscan = off")
+        # One round trip: a simple-protocol execute runs several statements.
+        await conn.execute("; ".join(settings))
 
     async def add_tools(
         self,
