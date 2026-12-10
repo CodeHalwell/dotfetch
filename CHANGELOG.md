@@ -187,6 +187,10 @@ docs site's base path and the shim's message now use the new addresses.
     pauses once for each gated call until each has its own decision.
   - `create_agent`, which runs each tool call as a task of its own, is
     unaffected.
+  - This reads LangGraph's task state. A LangGraph release that no longer
+    exposes it makes the adapter log one warning and fall back to the earlier
+    behaviour; CI checks the state is there on the LangGraph floor and weekly
+    on the latest release.
 
 ## [0.27.0] - 2026-11-25
 

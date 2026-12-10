@@ -537,6 +537,111 @@ async def test_langgraph_ungated_call_runs_when_the_graph_cannot_pause(fetcher):
     assert fetcher.sent == []
 
 
+@pytest.mark.parametrize("sync", [False, True])
+async def test_langgraph_reject_first_then_approve(fetcher, sync):
+    """The call asked about first is rejected and the second approved, over two resumes."""
+    pytest.importorskip("langgraph.prebuilt")
+    graph = await _tool_node_graph(fetcher)
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "send_email", {"to": "b@x"}))
+    first = await _run(graph, {"messages": [message]}, sync)
+    [asked] = first["__interrupt__"]
+    rejected = asked.value["tool_call_id"]
+    approved = "B" if rejected == "A" else "A"
+
+    result = await _approve_one_at_a_time(
+        graph,
+        first,
+        lambda call_id: {"approved": call_id != rejected, "tool_call_id": call_id},
+        sync,
+    )
+    assert fetcher.sent == [f"{approved.lower()}@x"]
+    messages = _tool_messages(result)
+    assert messages[approved].content == f"sent:{approved.lower()}@x"
+    assert messages[rejected].status == "error" and "rejected" in messages[rejected].content
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_langgraph_decision_naming_an_unknown_call_runs_nothing_twice(fetcher, sync):
+    """A decision naming no call of the step is spent on one call and nothing repeats."""
+    pytest.importorskip("langgraph.prebuilt")
+    from langgraph.types import Command
+
+    executed = _count_executions(fetcher)
+    graph = await _tool_node_graph(fetcher)
+    message = _ai(
+        ("A", "send_email", {"to": "a@x"}),
+        ("B", "send_email", {"to": "b@x"}),
+        ("W", "get_weather", {"city": "Oslo"}),
+    )
+    first = await _run(graph, {"messages": [message]}, sync)
+    stale = await _run(graph, Command(resume={"approved": True, "tool_call_id": "Z"}), sync)
+    # Refused gated calls still reach the fetcher, which refuses them: count what ran.
+    assert fetcher.sent == [] and "get_weather" not in executed
+    result = await _approve_one_at_a_time(
+        graph, stale, lambda call_id: {"approved": True, "tool_call_id": call_id}, sync
+    )
+    assert first["__interrupt__"]
+    assert len(fetcher.sent) == len(set(fetcher.sent))  # nothing ran twice
+    assert executed.count("get_weather") == 1
+    messages = _tool_messages(result)
+    assert set(messages) == {"A", "B", "W"}
+    assert messages["W"].content == "sunny in Oslo"
+    # The stale decision was taken by one gated call, which was not run on it.
+    assert len(fetcher.sent) == 1
+    [ran] = [k for k in ("A", "B") if messages[k].content.startswith("sent:")]
+    [refused] = [k for k in ("A", "B") if k != ran]
+    assert messages[refused].status == "error" and "approval" in messages[refused].content
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_langgraph_bare_approval_with_several_gated_calls_runs_the_ungated_one_once(
+    fetcher, sync
+):
+    pytest.importorskip("langgraph.prebuilt")
+    from langgraph.types import Command
+
+    executed = _count_executions(fetcher)
+    graph = await _tool_node_graph(fetcher)
+    message = _ai(
+        ("A", "send_email", {"to": "a@x"}),
+        ("B", "send_email", {"to": "b@x"}),
+        ("W", "get_weather", {"city": "Oslo"}),
+    )
+    await _run(graph, {"messages": [message]}, sync)
+    result = await _resume_until_done(graph, Command(resume=True), sync)
+    assert executed.count("get_weather") == 1 and fetcher.sent == []
+    messages = _tool_messages(result)
+    assert messages["W"].content == "sunny in Oslo"
+    assert all(messages[k].status == "error" for k in ("A", "B"))
+
+
+async def test_langgraph_missing_internals_fall_back_with_a_warning(fetcher, monkeypatch, caplog):
+    """Without the task state it reads, the adapter warns and still decides every call."""
+    pytest.importorskip("langgraph.prebuilt")
+    from dotfetch.integrations.frameworks import langchain as adapter
+
+    original = adapter._task_decisions
+
+    def without_scratchpad(config: Any) -> Any:
+        configurable = dict(config.get("configurable") or {})
+        configurable.pop("__pregel_scratchpad", None)
+        return original({**config, "configurable": configurable})
+
+    monkeypatch.setattr(adapter, "_task_decisions", without_scratchpad)
+    monkeypatch.setattr(adapter, "_warned_internals_missing", False)
+    graph = await _tool_node_graph(fetcher)
+    message = _ai(("A", "send_email", {"to": "a@x"}), ("B", "send_email", {"to": "b@x"}))
+    first = await _run(graph, {"messages": [message]}, False)
+    with caplog.at_level("WARNING", logger="dotfetch"):
+        result = await _approve_one_at_a_time(
+            graph, first, lambda call_id: {"approved": True, "tool_call_id": call_id}, False
+        )
+    assert "does not expose the task state" in caplog.text
+    assert caplog.text.count("does not expose the task state") == 1
+    assert set(fetcher.sent) == {"a@x", "b@x"}  # may repeat: the pre-fix behaviour
+    assert set(_tool_messages(result)) == {"A", "B"}
+
+
 def test_langgraph_named_call_ids():
     pytest.importorskip("langchain_core")
     from dotfetch.integrations.frameworks.langchain import _named_call_ids

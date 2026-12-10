@@ -88,8 +88,17 @@ _AWAITING_OTHERS_TEXT = (
     "waiting for a human decision."
 )
 
+
+class _Wait:
+    """Type of :data:`_WAIT`."""
+
+    def __repr__(self) -> str:
+        return "_WAIT"
+
+
 #: Returned by :func:`_ask_approval` (and ``_decide``) for a call that must not run yet.
-_WAIT = "wait"
+#: A sentinel object, so it cannot be confused with any value a resume carries.
+_WAIT = _Wait()
 _NO_DECISION = object()
 
 #: The id of the tool call being run, set by the tool's ``invoke``/``ainvoke``.
@@ -338,6 +347,20 @@ def _gated_siblings_sharing_the_task(spec: ToolSpec, config: Mapping[str, Any]) 
 
 #: Guards taking this resume's value into the task's list (see ``_task_decisions``).
 _RESUME_LOCK = threading.Lock()
+_warned_internals_missing = False
+
+
+def _warn_internals_missing() -> None:
+    """Say once that tool calls sharing a ``ToolNode`` step are back to the old behaviour."""
+    global _warned_internals_missing
+    if _warned_internals_missing:
+        return
+    _warned_internals_missing = True
+    logger.warning(
+        "This LangGraph version does not expose the task state dotfetch reads to "
+        "hold back tool calls that share a ToolNode step with approval-gated calls. "
+        "Such calls may run again when the run resumes after an approval."
+    )
 
 
 def _task_decisions(config: Mapping[str, Any]) -> list[Any] | None:
@@ -356,11 +379,14 @@ def _task_decisions(config: Mapping[str, Any]) -> list[Any] | None:
     take = getattr(scratchpad, "get_null_resume", None)
     send = configurable.get("__pregel_send")
     if not isinstance(resume, list) or not callable(take) or not callable(send):
+        _warn_internals_missing()
         return None
     with _RESUME_LOCK:
         try:
             new = take(True)
         except Exception:
+            _warn_internals_missing()
+            logger.debug("Could not read this resume's value.", exc_info=True)
             return None
         if new is not None:
             resume.append(new)
@@ -392,6 +418,13 @@ def _must_wait_for_other_decisions(decisions: list[Any], gated_ids: set[str]) ->
     decision that names no gated call of the task (a bare ``True``, say),
     so the task is interrupted again while there are fewer of those than
     gated calls left without a named decision.
+
+    Counting those is safe because ``interrupt()`` hands each one to a gated
+    call that has no named decision, and that call then ends without
+    interrupting again: a bare approval that is ambiguous, or a decision
+    naming some other call, is reported as not run. So with as many of them as
+    undecided gated calls, this attempt is the last one and nothing in it
+    runs twice.
     """
     named: set[str] = set()
     unattributed = 0
@@ -431,6 +464,9 @@ def _interrupt_for(request: dict[str, Any], call_id: str | None, siblings: set[s
     ``interrupt()`` hands out a task's resume values by position, and the calls
     of a ``ToolNode`` task reach it in no fixed order. A value naming another
     gated call of the task is left for that call, which finds it by its id.
+
+    The loop ends: each pass either takes the next of the task's resume values,
+    a finite list, or raises ``GraphInterrupt`` once they are used up.
     """
     while True:
         answer = _interrupt(request)
@@ -446,7 +482,7 @@ def _interrupt(request: dict[str, Any]) -> Any:
     return interrupt(request)
 
 
-def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | str | None:
+def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | _Wait | None:
     """Pause the LangGraph run for a human decision on this call.
 
     Returns ``True``/``False`` once the run is resumed with a decision for this
@@ -495,7 +531,7 @@ def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | str | 
     if answer is _NO_DECISION:
         answer = _interrupt_for(request, call_id, siblings)
 
-    def approved() -> bool | str:
+    def approved() -> bool | _Wait:
         if decisions is None or call_id is None:
             return True
         current = _task_decisions(config) or decisions
@@ -625,7 +661,7 @@ def _spec_to_langchain(
     tool_cls = _tool_class()
     model_mode = error_mode == "model"
 
-    def _decide(arguments: dict[str, Any]) -> bool | str | None:
+    def _decide(arguments: dict[str, Any]) -> bool | _Wait | None:
         """``True`` to run approved, ``False`` if rejected, ``None`` to just run.
 
         :data:`_WAIT` when the call must not run in this attempt.
@@ -639,7 +675,7 @@ def _spec_to_langchain(
     async def _arun(**kwargs: Any) -> Any:
         runtime = _runtime()
         decision = _decide(kwargs)
-        if decision is False or decision == _WAIT:
+        if decision is False or decision is _WAIT:
             from langchain_core.tools import ToolException
 
             raise ToolException(_REJECTED_TEXT if decision is False else _AWAITING_OTHERS_TEXT)
@@ -662,7 +698,7 @@ def _spec_to_langchain(
         # interrupt() and config live in this thread's context, not the bridge's.
         runtime = _runtime()
         decision = _decide(kwargs)
-        if decision is False or decision == _WAIT:
+        if decision is False or decision is _WAIT:
             from langchain_core.tools import ToolException
 
             raise ToolException(_REJECTED_TEXT if decision is False else _AWAITING_OTHERS_TEXT)
