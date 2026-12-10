@@ -167,3 +167,27 @@ async def test_an_old_ivfflat_index_is_replaced(pgvector_url: str) -> None:
         assert len(results) == 10
     finally:
         await upgraded.close()
+
+
+async def test_initialize_is_idempotent_and_safe_to_run_concurrently(pgvector_url: str) -> None:
+    """Re-initialising keeps the HNSW index; parallel first runs do not collide."""
+    import asyncio
+
+    from dotfetch.adapters.vector_stores.remote import PGVectorStore
+
+    table = "recall_concurrent"
+    await _fresh_store(pgvector_url, table)
+    stores = [
+        PGVectorStore(url=pgvector_url, table_name=table, dimension=DIMENSION) for _ in range(4)
+    ]
+    try:
+        await asyncio.gather(*(store.initialize() for store in stores))
+        assert await _index_method(pgvector_url, table) == "hnsw"
+
+        again = PGVectorStore(url=pgvector_url, table_name=table, dimension=DIMENSION)
+        await again.initialize()
+        await again.close()
+        assert await _index_method(pgvector_url, table) == "hnsw"
+    finally:
+        for store in stores:
+            await store.close()

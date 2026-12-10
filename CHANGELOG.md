@@ -162,10 +162,14 @@ docs site's base path and the shim's message now use the new addresses.
   its limit (HNSW otherwise returns at most 40 rows), and a namespace-filtered
   search keeps scanning with `hnsw.iterative_scan` on pgvector 0.8 or later,
   or uses an exact scan on older versions, so a small namespace in a large
-  table is not missed. HNSW needs pgvector 0.5.0 and at most 2,000
+  table is not missed (on 0.8+, within `hnsw.max_scan_tuples`, 20,000 rows by
+  default). HNSW needs pgvector 0.5.0 and at most 2,000
   dimensions; outside that, no index is built and searches are exact. The
   IVFFlat-to-HNSW rebuild happens once, during the first `initialize()` after
-  upgrading, and takes longer on a large table. On pgvector 0.5 to 0.7,
+  upgrading, and takes longer on a large table; it replaces any IVFFlat index
+  named `<table>_embedding_idx`, including one you built yourself. Setup
+  now runs under a PostgreSQL advisory lock, so several processes calling
+  `initialize()` at once no longer fail creating the same table or index. On pgvector 0.5 to 0.7,
   namespace-filtered searches read every row in the table, which is quick at
   tool-catalogue sizes.
 

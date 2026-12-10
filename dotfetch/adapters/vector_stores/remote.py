@@ -1075,47 +1075,55 @@ class PGVectorStore:
         self._pool = await asyncpg.create_pool(self._url)
 
         async with self._pool.acquire() as conn:
-            # Enable vector extension
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-
-            # Create table
-            await conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS "{self._table_name}" (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    namespace TEXT NOT NULL,
-                    description TEXT,
-                    tool_json TEXT NOT NULL,
-                    fingerprint TEXT,
-                    embedding vector({self._dimension}),
-                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            # The IF NOT EXISTS forms below are not safe against each other: two
+            # processes starting at once can both try to create the table (or
+            # rebuild an old IVFFlat index) and one fails on the catalogue. A
+            # transaction-scoped advisory lock runs the setup one at a time.
+            async with conn.transaction():
+                await conn.fetchval(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))", "dotfetch:pgvector_setup"
                 )
-            """)
+                # Enable vector extension
+                await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
 
-            # Migrate pre-fingerprint tables in place (no-op when present).
-            # Tools without a fingerprint simply re-embed on the next sync.
-            await conn.execute(f"""
-                ALTER TABLE "{self._table_name}"
-                ADD COLUMN IF NOT EXISTS fingerprint TEXT
-            """)
+                # Create table
+                await conn.execute(f"""
+                    CREATE TABLE IF NOT EXISTS "{self._table_name}" (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        namespace TEXT NOT NULL,
+                        description TEXT,
+                        tool_json TEXT NOT NULL,
+                        fingerprint TEXT,
+                        embedding vector({self._dimension}),
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                    )
+                """)
 
-            # Sync metadata table (embedder_id / dimension tracking)
-            await conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS "{self._meta_table_name}" (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-                )
-            """)
+                # Migrate pre-fingerprint tables in place (no-op when present).
+                # Tools without a fingerprint simply re-embed on the next sync.
+                await conn.execute(f"""
+                    ALTER TABLE "{self._table_name}"
+                    ADD COLUMN IF NOT EXISTS fingerprint TEXT
+                """)
 
-            await self._ensure_vector_index(conn)
+                # Sync metadata table (embedder_id / dimension tracking)
+                await conn.execute(f"""
+                    CREATE TABLE IF NOT EXISTS "{self._meta_table_name}" (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                    )
+                """)
 
-            # Create namespace index for filtering
-            await conn.execute(f"""
-                CREATE INDEX IF NOT EXISTS "{self._table_name}_namespace_idx"
-                ON "{self._table_name}" (namespace)
-            """)
+                await self._ensure_vector_index(conn)
+
+                # Create namespace index for filtering
+                await conn.execute(f"""
+                    CREATE INDEX IF NOT EXISTS "{self._table_name}_namespace_idx"
+                    ON "{self._table_name}" (namespace)
+                """)
 
         self._initialized = True
         logger.info(f"Initialized PGVector table: {self._table_name}")
@@ -1187,8 +1195,9 @@ class PGVectorStore:
         An HNSW scan returns at most ``hnsw.ef_search`` rows (40 by default)
         before the ``WHERE`` clause is applied, so a larger ``LIMIT`` or a
         namespace filter could come back short. ``ef_search`` is raised to the
-        request size, and a filtered query keeps scanning (pgvector 0.8+) or,
-        on older versions, skips the index for an exact scan.
+        request size, and a filtered query keeps scanning (pgvector 0.8+, up
+        to ``hnsw.max_scan_tuples``, 20,000 rows by default) or, on older
+        versions, skips the index for an exact scan.
         """
         if not self._hnsw:
             return
@@ -1198,6 +1207,9 @@ class PGVectorStore:
             if filtered or size > _HNSW_MAX_EF_SEARCH:
                 settings.append("SET LOCAL hnsw.iterative_scan = strict_order")
         elif filtered or size > _HNSW_MAX_EF_SEARCH:
+            # Deliberate, and only for this transaction: it turns the HNSW
+            # scan into an exact one (the namespace btree index can still be
+            # used through a bitmap scan).
             settings.append("SET LOCAL enable_indexscan = off")
         # One round trip: a simple-protocol execute runs several statements.
         await conn.execute("; ".join(settings))
