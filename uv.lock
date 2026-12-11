@@ -2443,7 +2443,7 @@ wheels = [
 
 [[package]]
 name = "dotfetch"
-version = "0.27.0"
+version = "0.28.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' or (extra == 'extra-8-dotfetch-agent-frameworks' and extra == 'extra-8-dotfetch-openai-agents') or (extra == 'extra-8-dotfetch-all' and extra == 'extra-8-dotfetch-openai-agents') or (extra == 'extra-8-dotfetch-crewai' and extra == 'extra-8-dotfetch-openai-agents')" },

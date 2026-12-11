@@ -95,6 +95,24 @@ Two facts from those files worth carrying everywhere:
 
 7. **Importing `dotfetch` configures no logging.** As of 0.8.0 the library attaches a `NullHandler` and never sets handlers or levels on your behalf, so a default `DotFetch()` is silent. Opt into console output with `enable_console_logging()` (or your own logging config).
 
+8. **`SecurityPolicy` gates execution; the model never gets past it.** Pass `DotFetch(security_policy=SecurityPolicy(...))` (`from dotfetch.core.security import SecurityPolicy`):
+
+   ```python
+   from dotfetch import DotFetch, ToolCapability
+   from dotfetch.core.security import SecurityPolicy
+
+   fetcher = DotFetch(security_policy=SecurityPolicy(
+       require_confirmation=["delete_*", "payment_*"],   # default: delete_*, payment_*, drop_*, refund_*
+       allowed_domains=["api.example.com"],              # URLs in arguments must resolve here
+       allowed_capabilities=[ToolCapability.READ_DATA],  # default None: no restriction
+   ))
+
+   @fetcher.register(capabilities=[ToolCapability.DELETE_DATA])
+   def delete_row(row_id: str) -> str: ...   # not retrieved, and refused if called
+   ```
+
+   Confirmation patterns drive each framework's own approval flow (see the per-framework references). `allowed_capabilities` hides tools declaring a capability outside it from retrieval and refuses them at execution; tools that declare no capabilities are unaffected, so label the ones you mean to restrict. `[]` grants nothing. `ConversationContext.user_capabilities` narrows retrieval per user the same way.
+
 ## Installing
 
 This project uses **uv** as its package manager; `pip` works as a fallback. Inside a uv project use `uv add`; for an ad-hoc environment use `uv pip install`.
@@ -166,8 +184,10 @@ def get_weather(city: str) -> str:
     return f"Weather in {city}: sunny"
 
 tools = await dot.fetch("weather in Paris", limit=3)
-results = await dot.execute_tool_calls(response)  # after the model replies
+results = await dot.execute_tool_calls(response, tools=tools)  # after the model replies
 ```
+
+Always pass `tools=` (what you offered the model) to `execute_tool_calls`. The tool name in a call is chosen by the model; without `tools=` it is looked up in the whole registry, so a call for a tool the model was never shown still runs. With it, such a call is refused and the model gets an error. `namespaces=[...]` instead limits lookup to those namespaces. A call addressed as `namespace.name` is refused unless one of the two covers it.
 
 `dot.configure(...)` (before registering) chooses the shared instance's embedder or store; `dot.default_fetcher()` returns it. Prefer explicit `DotFetch(...)` instances for more than one registry, in libraries, and in tests.
 
@@ -228,7 +248,11 @@ resp = await client.chat.completions.create(
     messages=[{"role": "user", "content": "weather in Paris?"}],
     tools=tools,
 )
+results = await fetcher.execute_tool_calls(resp, tools=tools)  # run the calls, guarded
+# messages.extend(results), then call the model again
 ```
+
+`execute_tool_calls(response, dialect=..., tools=...)` extracts every tool call, runs each through the policy, timeout, retry and circuit-breaker stack, and returns results in the provider's reply shape. Pass the same `tools` you offered the model so it can only run those; `dialect` must match the one you retrieved in.
 
 | Provider | Adapter class | Namespace import | Method |
 |---|---|---|---|
@@ -538,6 +562,9 @@ This catches the headline mistakes: a tool description that names another tool (
 | `add_skills_from_directory` loaded fewer skills than `find -name SKILL.md` counts (0.23.0 and earlier) | The recursive walk did not follow symlinked skill directories | Upgrade; or pass the real directory the links point at |
 | `Skill '...' body is N characters; truncated to 50000` | The `SKILL.md` body is over the storage cap, so only its start is stored and injected | Move detail into `references/*.md` beside it and link to them |
 | `DeprecationWarning` about `"per_call"` or `"per-call"` | Renamed in 0.24.0 so one vocabulary covers both: a turn is a model step, a run a top-level invocation | `query_strategy="per_turn"` (was `"per_call"`); `live_tier == "per-run"` (was `"per-call"`). The old spellings still work |
+| `execute_tool_calls` result says a tool "was not among the tools offered" or a qualified `namespace.name` call is refused (0.28.0+) | The model named a tool outside `tools=`, or used a qualified name the schemas never carried | Expected; offer the tool this turn, or pass `namespaces=[...]` to allow a namespace |
+| A tool with `capabilities=[...]` is never retrieved and refused at execution (0.28.0+) | `SecurityPolicy(allowed_capabilities=...)` excludes one of its capabilities | Add the capability to the allow-list, or drop it from the tool |
+| A LanceDB store found nothing after upgrading to 0.28.0 | With no `db_path`, `LanceDBVectorStore` now always uses `~/.dotfetch/lancedb`, never `./.dotfetch/lancedb` | Pass `db_path=".dotfetch/lancedb"` to keep the working-directory store |
 | Cold-start re-embeds every time | Default `InMemoryVectorStore` is ephemeral | Wrap embedder in `CachedEmbedder` or use `[lancedb]` |
 | OpenAI embedder can't reach my proxy | Custom base_url not configured | Pass `api_base=...` in `EmbedderConfig` or set `OPENAI_BASE_URL` |
 | No telemetry / INFO logs appear (0.8.0+) | Library no longer configures logging by default | Call `enable_console_logging()` or configure your own handler on the `dotfetch` logger |
@@ -577,7 +604,9 @@ embedder = CachedEmbedder(base)   # default: ~/.cache/dotfetch/embeddings.sqlite
 fetcher = DotFetch(embedder=embedder)
 ```
 
-Cache is keyed by `(embedder_id, sha256(text))` — different models / dimensions never collide.
+Cache is keyed by `(embedder_id, sha256(text))` — different models / dimensions never collide. The file is created readable by the owner only, and at most `max_cached_queries` (default 10,000) query embeddings are kept; document embeddings are not capped.
+
+`NomicEmbedder` runs a model repository's own code (`trust_remote_code`) only for `nomic-ai/` models; for another model pass `trust_remote_code=True` deliberately, and `revision="<commit>"` to pin what is loaded.
 
 ## Query generators reference
 
