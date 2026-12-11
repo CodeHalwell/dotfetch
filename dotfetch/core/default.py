@@ -12,7 +12,7 @@ apps that need one registry::
         ...
 
     tools = await dot.fetch("Is it raining in Leeds?")
-    results = await dot.execute_tool_calls(response)
+    results = await dot.execute_tool_calls(response, tools=tools)
 
 Each function calls the same method on one shared :class:`DotFetch`, created
 on first use with the class's own defaults. :func:`configure` replaces it

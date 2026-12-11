@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-11
+
+This release carries the fixes from a security audit of 0.27.0, makes
+`PGVectorStore` searches return what they should, and stops LangGraph running
+an approved tool call twice. Three of the security fixes change defaults, so
+read "Upgrading" before you deploy it.
+
+**Upgrading from 0.27.0.**
+
+- **A2A servers bind `127.0.0.1`.** `serve_a2a()` on any other interface now
+  raises unless you pass `auth_token="..."` (or `allow_unauthenticated=True`
+  behind an authenticating proxy). Callers send the token with
+  `A2AAgentConfig(headers={"Authorization": "Bearer ..."})`.
+- **MCP servers on loopback check `Host` and `Origin`.** A client that reaches
+  `serve_mcp("http")` or `("sse")` by a name other than `localhost` or a
+  loopback address needs that name in `allowed_hosts` (`--allowed-host` on
+  `dotfetch serve-mcp`).
+- **`execute_tool_calls()` refuses `namespace.name` calls.** Pass `tools=`
+  (what you offered the model) in every loop; it refuses any call outside
+  that set. `namespaces=` resolves bare names in the namespaces you list.
+- **Capabilities are enforced.** `ConversationContext.user_capabilities=[]` now
+  grants nothing rather than everything, and the new
+  `SecurityPolicy(allowed_capabilities=...)` hides and refuses tools declaring
+  a capability outside it. The default, `None`, changes nothing.
+- **`LanceDBVectorStore()` with no `db_path` always opens
+  `~/.dotfetch/lancedb`.** Pass `db_path=".dotfetch/lancedb"` if you relied on
+  a store in the working directory; a warning says so when one is found.
+- **`PGVectorStore.initialize()` rebuilds its index once**, replacing an
+  IVFFlat index named `<table>_embedding_idx` with HNSW. This takes longer on
+  a large table, the first time only.
+- **Agent Framework pauses for approval** on tools matched by a
+  `SecurityPolicy(require_confirmation=...)` pattern, where they used to fail.
+- **`CachedEmbedder` no longer reads query vectors cached by earlier
+  releases**; document embeddings are still read. Deleting the cache file
+  reclaims the space, at the cost of re-embedding your tools once.
+- **`NomicEmbedder` loads remote model code only for `nomic-ai/` models**;
+  pass `trust_remote_code=True` for another.
+
 ### Security
 
 Fixes from a security audit of 0.27.0. Three change defaults; they are listed
@@ -132,23 +170,13 @@ first.
 - The demo tools under `examples/project_demo` that delete, write or execute
   are registered with `requires_confirmation=True`, and `solve_equation`
   accepts arithmetic only.
-
-
-**Fixed.** Printing or logging an `EmbedderConfig`, `VectorStoreConfig` or
-`LLMConfig` (or a `DotFetchConfig` holding one), for instance in an f-string, a
-log line or a traceback, showed its `api_key` in full. The key is now kept out
-of `repr()` and `str()`, as `MCPServerConfig` already keeps its `env` and
-`headers`. `.api_key` still returns the key, and `model_dump()` still includes
-it, so redact a dump before logging it. The library itself never logged these
-objects.
-
-The GitHub repository has been renamed too, to
-[`CodeHalwell/dotfetch`](https://github.com/CodeHalwell/dotfetch), and the
-documentation moved with it to <https://codehalwell.github.io/dotfetch/>. This
-corrects the 0.27.0 notes, which said both kept their names. Links to the old
-repository redirect; links to the old documentation address,
-`codehalwell.github.io/Agent-Gantry`, do not. The package's project links, the
-docs site's base path and the shim's message now use the new addresses.
+- Printing or logging an `EmbedderConfig`, `VectorStoreConfig` or `LLMConfig`
+  (or a `DotFetchConfig` holding one), for instance in an f-string, a log line
+  or a traceback, showed its `api_key` in full. The key is now kept out of
+  `repr()` and `str()`, as `MCPServerConfig` already keeps its `env` and
+  `headers`. `.api_key` still returns the key, and `model_dump()` still
+  includes it, so redact a dump before logging it. The library itself never
+  logged these objects.
 
 ### Fixed
 
@@ -187,13 +215,30 @@ docs site's base path and the shim's message now use the new addresses.
     pauses once for each gated call until each has its own decision.
   - This applies only to the calls one `ToolNode` runs together, and only to
     calls of that node's dotfetch tools that ask for approval (a LangChain
-    tool of your own never asks, even if a confirmation pattern matches it). `create_agent`, which runs each
-    tool call as a task of its own, and nodes of your own that call the tools
-    are unaffected.
+    tool of your own never asks, even if a confirmation pattern matches it).
+    `create_agent`, which runs each tool call as a task of its own, and nodes
+    of your own that call the tools are unaffected.
   - This reads LangGraph's task state. A LangGraph release that no longer
     exposes it makes the adapter log one warning and fall back to the earlier
     behaviour; CI checks the state is there on the LangGraph floor and weekly
     on the latest release.
+
+### Documentation
+
+- The bundled Claude Skill (`dotfetch install-skill --claude`) covers this
+  release: `tools=` on every `execute_tool_calls()` example, `SecurityPolicy`
+  with `allowed_capabilities`, the LanceDB default path, `CachedEmbedder`'s
+  query limit and `NomicEmbedder`'s `trust_remote_code`, alongside the A2A,
+  MCP and LangGraph approval changes it already described.
+- The README and the `dotfetch` module docstrings pass `tools=` to
+  `execute_tool_calls()`.
+- The GitHub repository has been renamed too, to
+  [`CodeHalwell/dotfetch`](https://github.com/CodeHalwell/dotfetch), and the
+  documentation moved with it to <https://codehalwell.github.io/dotfetch/>.
+  This corrects the 0.27.0 notes, which said both kept their names. Links to
+  the old repository redirect; links to the old documentation address,
+  `codehalwell.github.io/Agent-Gantry`, do not. The package's project links,
+  the docs site's base path and the shim's message now use the new addresses.
 
 ## [0.27.0] - 2026-11-25
 

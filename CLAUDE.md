@@ -96,7 +96,7 @@ Everything funnels through one facade: **`DotFetch`** in `dotfetch/core/fetcher.
 
 ## Repo notes
 
-- Version of record is `pyproject.toml` / `dotfetch/__init__.py` `__version__` (currently `0.27.0`). Keep `package.json`, `package-lock.json`, `uv.lock`, `README.md` and the dated changelog in sync too; `scripts/check_release.py` validates release metadata.
+- Version of record is `pyproject.toml` / `dotfetch/__init__.py` `__version__` (currently `0.28.0`). Keep `package.json`, `package-lock.json`, `uv.lock`, `README.md` and the dated changelog in sync too; `scripts/check_release.py` validates release metadata.
 - `.jules/` holds accumulated performance-optimization learnings (e.g. vectorized MMR, fast token matching) — useful context when optimizing the router or serialization paths.
 - `CHANGELOG.md` should be updated for user-facing changes.
 - Releasing/publishing: see `RELEASING.md` and `PUBLISHING.md`.

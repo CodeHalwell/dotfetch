@@ -2093,7 +2093,7 @@ class DotFetch:
 
         Example:
             >>> response = await client.chat.completions.create(...)  # doctest: +SKIP
-            >>> results = await fetcher.execute_tool_calls(response)  # doctest: +SKIP
+            >>> results = await fetcher.execute_tool_calls(response, tools=tools)  # doctest: +SKIP
             >>> messages.extend(results)  # doctest: +SKIP
         """
         from dotfetch.adapters.tool_spec.base import ToolCallPayload
