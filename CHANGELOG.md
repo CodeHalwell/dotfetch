@@ -170,6 +170,30 @@ docs site's base path and the shim's message now use the new addresses.
     index is built and searches are exact.
   - Setup runs under PostgreSQL advisory locks, so several processes calling
     `initialize()` at once no longer fail creating the same table or index.
+- LangChain/LangGraph: a tool call no longer runs twice when one `ToolNode`
+  step holds several confirmation-gated calls approved over successive
+  resumes. LangGraph re-runs the whole node on each resume and discards what
+  an interrupted attempt did, so a call approved on the first resume ran then
+  and again on the next one; an ungated call in the same step ran on every
+  attempt too.
+  - No call in such a step runs, gated or not, until every gated call in it
+    has a decision. The calls then run once, in the attempt LangGraph keeps.
+    A call held back meanwhile reports that it is waiting for other decisions,
+    and that result is discarded with the interrupted attempt.
+  - A named decision (`{"approved": ..., "tool_call_id": ...}`) is matched to
+    its call by id. LangGraph hands resume values to whichever call reaches
+    `interrupt()` first, and `ToolNode` runs its calls in no fixed order, so a
+    decision could land on another call, which was then not run. A step now
+    pauses once for each gated call until each has its own decision.
+  - This applies only to the calls one `ToolNode` runs together, and only to
+    calls of that node's dotfetch tools that ask for approval (a LangChain
+    tool of your own never asks, even if a confirmation pattern matches it). `create_agent`, which runs each
+    tool call as a task of its own, and nodes of your own that call the tools
+    are unaffected.
+  - This reads LangGraph's task state. A LangGraph release that no longer
+    exposes it makes the adapter log one warning and fall back to the earlier
+    behaviour; CI checks the state is there on the LangGraph floor and weekly
+    on the latest release.
 
 ## [0.27.0] - 2026-11-25
 

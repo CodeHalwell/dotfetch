@@ -163,15 +163,22 @@ jobs:
             tests/frameworks/test_openai_agents.py tests/frameworks/test_openai_agents_live.py \
             tests/frameworks/test_openai_agents_native.py -v
 
+      # langgraph-prebuilt is pinned with it: langgraph 1.0.0 accepts any
+      # prebuilt 1.0.x, but prebuilt 1.0.10 imports `ExecutionInfo`, which
+      # langgraph 1.0.0 lacks, so `ToolNode` would not import (checked
+      # 2026-12-10). test_langgraph_resume.py guards the task state the
+      # adapter reads to stop ToolNode calls repeating across resumes.
       - name: LangChain / LangGraph floor (1.0.0)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           uv venv .venv-langchain-floor --python ${{ matrix.python-version }}
           uv pip install --python .venv-langchain-floor ".[dev]" \
-            "langchain==1.0.0" "langchain-core==1.0.0" "langgraph==1.0.0"
+            "langchain==1.0.0" "langchain-core==1.0.0" "langgraph==1.0.0" \
+            "langgraph-prebuilt==1.0.0"
           .venv-langchain-floor/bin/python -m pytest \
             tests/frameworks/test_langchain.py tests/frameworks/test_langgraph.py \
-            tests/frameworks/test_langgraph_live.py tests/frameworks/test_langgraph_native.py -v
+            tests/frameworks/test_langgraph_live.py tests/frameworks/test_langgraph_native.py \
+            tests/frameworks/test_langgraph_resume.py -v
 
       - name: Google ADK floor (2.6.1)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'

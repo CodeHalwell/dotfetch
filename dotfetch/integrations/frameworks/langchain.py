@@ -19,7 +19,9 @@ and LangGraph's ``ToolNode`` all consume. Every call routes through
   ``{"approved": True, "tool_call_id": request["tool_call_id"]}``, and is then
   only ever used by that call. Naming it is required when one ``ToolNode`` run
   holds several gated calls: a bare ``True`` could reach any of them, so it is
-  refused there and the call is not run.
+  refused there and the call is not run. In such a step named decisions are
+  matched by id, and no call in the step runs until every gated call has a
+  decision, because LangGraph re-runs the node on each resume.
   This needs a LangGraph run with a checkpointer; elsewhere the model is told
   the call needs approval and it is not run.
 - **Run context** -- a dotfetch tool reads the LangGraph run (``context=``,
@@ -40,6 +42,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -80,6 +83,23 @@ _PENDING_APPROVAL_TEXT = (
     "approve it, or continue without it."
 )
 _REJECTED_TEXT = "The user rejected this tool call, so it was not run."
+_AWAITING_OTHERS_TEXT = (
+    "This tool call has not run yet: other tool calls in the same step are still "
+    "waiting for a human decision."
+)
+
+
+class _Wait:
+    """Type of :data:`_WAIT`."""
+
+    def __repr__(self) -> str:
+        return "_WAIT"
+
+
+#: Returned by :func:`_ask_approval` (and ``_decide``) for a call that must not run yet.
+#: A sentinel object, so it cannot be confused with any value a resume carries.
+_WAIT = _Wait()
+_NO_DECISION = object()
 
 #: The id of the tool call being run, set by the tool's ``invoke``/``ainvoke``.
 _CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -224,8 +244,10 @@ def _gated_tool_names(fetcher: DotFetch) -> set[str]:
     return names
 
 
-def _other_pending_calls(configurable: Mapping[str, Any], call_id: str) -> list[str] | None:
-    """Names of the other unanswered tool calls issued alongside ``call_id``.
+def _pending_sibling_calls(
+    configurable: Mapping[str, Any], call_id: str
+) -> list[tuple[str, str]] | None:
+    """``(id, name)`` of the other unanswered tool calls issued alongside ``call_id``.
 
     Read from the graph's ``messages`` state: the AI message carrying this call,
     minus the calls that already have a ``ToolMessage``. ``None`` when that
@@ -244,11 +266,17 @@ def _other_pending_calls(configurable: Mapping[str, Any], call_id: str) -> list[
             continue
         answered = {getattr(m, "tool_call_id", None) for m in messages[index + 1 :]}
         return [
-            str(c.get("name"))
+            (str(c.get("id")), str(c.get("name")))
             for c in calls
             if isinstance(c, Mapping) and c.get("id") != call_id and c.get("id") not in answered
         ]
     return None
+
+
+def _other_pending_calls(configurable: Mapping[str, Any], call_id: str) -> list[str] | None:
+    """Names of the other unanswered tool calls issued alongside ``call_id``."""
+    pending = _pending_sibling_calls(configurable, call_id)
+    return None if pending is None else [name for _, name in pending]
 
 
 def _bare_approval_is_ambiguous(spec: ToolSpec, config: Mapping[str, Any]) -> bool:
@@ -286,19 +314,239 @@ def _bare_approval_is_ambiguous(spec: ToolSpec, config: Mapping[str, Any]) -> bo
     return not (own_task and configurable.get("__pregel_resume_map"))
 
 
-def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | None:
+_NOT_KNOWN = object()
+
+
+def _tool_node_tools(configurable: Mapping[str, Any]) -> Any:
+    """The ``ToolNode``'s tools by name for this task, or ``None`` if its node is not one.
+
+    The running task is reached through LangGraph's ``__pregel_call``, whose
+    first argument is a weak reference to it, and its node is the step of its
+    ``proc`` with a ``tools_by_name`` mapping. :data:`_NOT_KNOWN` when the task
+    cannot be read.
+    """
+    call = configurable.get("__pregel_call")
+    args = getattr(call, "args", None) or ()
+    try:
+        task = args[0]() if args and callable(args[0]) else None
+    except Exception:
+        task = None
+    proc = getattr(task, "proc", None)
+    if proc is None:
+        return _NOT_KNOWN
+    for step in getattr(proc, "steps", None) or (proc,):
+        tools = getattr(step, "tools_by_name", None)
+        if isinstance(tools, Mapping):
+            return tools
+    return None
+
+
+def _asks_for_approval(tool: Any) -> bool:
+    """Whether ``tool`` is one of this adapter's tools and interrupts for approval.
+
+    Only those ask: another tool in the ``ToolNode`` never interrupts, even
+    when the fetcher's confirmation patterns match its name.
+    """
+    asks = getattr(tool, "_dotfetch_asks_approval", None)
+    if not callable(asks):
+        return False
+    try:
+        return bool(asks())
+    except Exception:
+        logger.debug("Could not tell whether a sibling tool asks for approval.", exc_info=True)
+        return False
+
+
+def _gated_siblings_sharing_the_task(spec: ToolSpec, config: Mapping[str, Any]) -> set[str]:
+    """Ids of the other confirmation-gated calls that run in this call's task.
+
+    Only a ``ToolNode`` task runs several calls of one AI message together,
+    sharing its interrupts and its resume values; it runs every call of the
+    message. A sibling counts only when its tool in that node is one of this
+    adapter's and asks for approval: a call naming a tool the node does not
+    hold fails without asking, and other tools never ask.
+    So this is empty when the call runs in a task of its own (``create_agent``
+    sends each tool call as a separate task), when the task's node is not a
+    ``ToolNode`` (a node of your own that calls the tools, say), and when this
+    cannot be read.
+    """
+    call_id = _CALL_ID.get()
+    if call_id is None:
+        return set()
+    configurable = config.get("configurable") or {}
+    triggers = (config.get("metadata") or {}).get("langgraph_triggers") or ()
+    if "__pregel_push" in triggers:
+        return set()
+    siblings = _pending_sibling_calls(configurable, call_id)
+    if not siblings:
+        return set()
+    node_tools = _tool_node_tools(configurable)
+    if node_tools is _NOT_KNOWN:
+        _warn_internals_missing()
+        return set()
+    if node_tools is None:
+        return set()
+    return {sibling_id for sibling_id, name in siblings if _asks_for_approval(node_tools.get(name))}
+
+
+#: Guards taking this resume's value into the task's list (see ``_task_decisions``).
+#: A thread lock: ToolNode's sync path runs calls on threads, and its async path
+#: runs them on one event loop, which this also serialises because the guarded
+#: section never awaits. Keep it free of ``await``.
+_RESUME_LOCK = threading.Lock()
+_warned_internals_missing = False
+
+
+def _warn_internals_missing() -> None:
+    """Say once that tool calls sharing a ``ToolNode`` step are back to the old behaviour."""
+    global _warned_internals_missing
+    if _warned_internals_missing:
+        return
+    _warned_internals_missing = True
+    logger.warning(
+        "This LangGraph version does not expose the task state dotfetch reads to "
+        "hold back tool calls that share a ToolNode step with approval-gated calls. "
+        "Such calls may run again when the run resumes after an approval."
+    )
+
+
+def _task_decisions(config: Mapping[str, Any]) -> list[Any] | None:
+    """Every decision this attempt of the task holds: earlier resumes' and this one's.
+
+    LangGraph keeps a task's resume values in a list, and the value of the
+    current ``Command(resume=...)`` apart until an ``interrupt()`` takes it.
+    This takes it the same way ``interrupt()`` does -- appended to the list,
+    which is written back to the checkpoint -- so the list is complete
+    whichever call in the task reads it first. ``None`` if the LangGraph
+    internals this relies on are not there.
+    """
+    configurable = config.get("configurable") or {}
+    scratchpad = configurable.get("__pregel_scratchpad")
+    resume = getattr(scratchpad, "resume", None)
+    take = getattr(scratchpad, "get_null_resume", None)
+    send = configurable.get("__pregel_send")
+    if not isinstance(resume, list) or not callable(take) or not callable(send):
+        _warn_internals_missing()
+        return None
+    with _RESUME_LOCK:
+        try:
+            new = take(True)
+        except Exception:
+            _warn_internals_missing()
+            logger.debug("Could not read this resume's value.", exc_info=True)
+            return None
+        if new is not None:
+            resume.append(new)
+            send([("__resume__", resume)])
+        return list(resume)
+
+
+def _decision_for(decisions: list[Any], call_id: str) -> Any:
+    """The first decision naming ``call_id``, or :data:`_NO_DECISION`."""
+    for decision in decisions:
+        named = _named_call_ids(decision)
+        if named and call_id in named:
+            return decision
+    return _NO_DECISION
+
+
+def _must_wait_for_other_decisions(decisions: list[Any], gated_ids: set[str]) -> bool:
+    """Whether a call must hold off because its task will be interrupted in this attempt.
+
+    LangGraph runs a node again from the start on every resume and discards
+    what an interrupted attempt did. When one ``ToolNode`` task holds gated
+    calls, their decisions arrive one resume at a time, so a call that ran in
+    an earlier attempt -- an approved one, or one needing no approval -- would
+    run again on the next resume. A call therefore runs only in the attempt
+    where every gated call in the task has a decision, the attempt whose
+    results LangGraph keeps.
+
+    A gated call has a decision when one names it. The others each take one
+    decision that names no gated call of the task (a bare ``True``, say),
+    so the task is interrupted again while there are fewer of those than
+    gated calls left without a named decision.
+
+    Counting those is safe because ``interrupt()`` hands each one to a gated
+    call that has no named decision, and that call then ends without
+    interrupting again: a bare approval that is ambiguous, or a decision
+    naming some other call, is reported as not run. So with as many of them as
+    undecided gated calls, this attempt is the last one and nothing in it
+    runs twice.
+    """
+    named: set[str] = set()
+    unattributed = 0
+    for decision in decisions:
+        ids = _named_call_ids(decision)
+        if ids and ids & gated_ids:
+            named |= ids & gated_ids
+        else:
+            unattributed += 1
+    return len(gated_ids - named) > unattributed
+
+
+def _ungated_call_must_wait(spec: ToolSpec) -> bool:
+    """Whether a call needing no approval must wait for its gated siblings' decisions."""
+    try:
+        from langgraph.config import get_config
+    except ImportError:
+        return False
+    try:
+        config = get_config()
+    except RuntimeError:  # not inside a graph run
+        return False
+    if (config.get("configurable") or {}).get("__pregel_checkpointer") is None:
+        return False  # gated calls report "not run" instead of interrupting
+    gated = _gated_siblings_sharing_the_task(spec, config)
+    if not gated:
+        return False
+    decisions = _task_decisions(config)
+    if decisions is None:
+        return False
+    return _must_wait_for_other_decisions(decisions, gated)
+
+
+def _interrupt_for(request: dict[str, Any], call_id: str | None, siblings: set[str]) -> Any:
+    """``interrupt()`` until it returns a decision that is not addressed to a sibling.
+
+    ``interrupt()`` hands out a task's resume values by position, and the calls
+    of a ``ToolNode`` task reach it in no fixed order. A value naming another
+    gated call of the task is left for that call, which finds it by its id.
+
+    The loop ends: each pass either takes the next of the task's resume values,
+    a finite list, or raises ``GraphInterrupt`` once they are used up.
+    """
+    while True:
+        answer = _interrupt(request)
+        named = _named_call_ids(answer)
+        if named and call_id not in named and named & siblings:
+            continue
+        return answer
+
+
+def _interrupt(request: dict[str, Any]) -> Any:
+    from langgraph.types import interrupt
+
+    return interrupt(request)
+
+
+def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | _Wait | None:
     """Pause the LangGraph run for a human decision on this call.
 
     Returns ``True``/``False`` once the run is resumed with a decision for this
     call, or ``None`` when the call has no usable decision and must not run as
     approved: there is no resumable LangGraph run to pause (no graph, or no
     checkpointer), the decision names a different ``tool_call_id``, or an
-    approval names no call while several gated calls share the run. Raises
+    approval names no call while several gated calls share the run. Returns
+    :data:`_WAIT` for an approved call whose task still has gated calls
+    without a decision (see :func:`_must_wait_for_other_decisions`). Raises
     LangGraph's ``GraphInterrupt`` to pause the run.
+
+    In a task shared with other gated calls, a decision naming this call is
+    found by its ``tool_call_id`` wherever it sits among the task's resume
+    values, rather than by the order the calls reached ``interrupt()``.
     """
     try:
         from langgraph.config import get_config
-        from langgraph.types import interrupt
     except ImportError:
         return None
     try:
@@ -315,15 +563,28 @@ def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | None:
         )
         return None
     call_id = _CALL_ID.get()
-    answer = interrupt(
-        {
-            "type": "fetcher_approval",
-            "tool": spec.native_name,
-            "description": spec.description,
-            "arguments": dict(arguments),
-            "tool_call_id": call_id,
-        }
-    )
+    request = {
+        "type": "fetcher_approval",
+        "tool": spec.native_name,
+        "description": spec.description,
+        "arguments": dict(arguments),
+        "tool_call_id": call_id,
+    }
+    siblings = _gated_siblings_sharing_the_task(spec, config)
+    decisions = _task_decisions(config) if siblings else None
+    answer = _NO_DECISION
+    if decisions is not None and call_id is not None:
+        answer = _decision_for(decisions, call_id)
+    if answer is _NO_DECISION:
+        answer = _interrupt_for(request, call_id, siblings)
+
+    def approved() -> bool | _Wait:
+        if decisions is None or call_id is None:
+            return True
+        current = _task_decisions(config) or decisions
+        gated = siblings | {call_id}
+        return _WAIT if _must_wait_for_other_decisions(current, gated) else True
+
     named = _named_call_ids(answer)
     if named is not None:
         if call_id is None or call_id not in named:
@@ -334,7 +595,9 @@ def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | None:
                 call_id,
             )
             return None
-        return _is_approval(answer)
+        if not _is_approval(answer):
+            return False
+        return approved()
     if not _is_approval(answer):
         return False
     if _bare_approval_is_ambiguous(spec, config):
@@ -346,7 +609,7 @@ def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | None:
             call_id,
         )
         return None
-    return True
+    return approved()
 
 
 def _needs_approval(spec: ToolSpec) -> bool:
@@ -401,8 +664,13 @@ def _tool_class() -> Any:
     if cached is not None:
         return cached
 
+    from pydantic import PrivateAttr
+
     class DotFetchStructuredTool(StructuredTool):  # type: ignore[misc, valid-type]
         """A dotfetch tool as a LangChain ``StructuredTool``."""
+
+        #: Whether a call of this tool interrupts the graph for approval.
+        _dotfetch_asks_approval: Any = PrivateAttr(default=None)
 
         def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
             token = _CALL_ID.set(_call_id(input))
@@ -445,19 +713,28 @@ def _spec_to_langchain(
     tool_cls = _tool_class()
     model_mode = error_mode == "model"
 
-    def _decide(arguments: dict[str, Any]) -> bool | None:
-        """``True`` to run approved, ``False`` if rejected, ``None`` to just run."""
-        if not model_mode or not _needs_approval(spec):
+    def _decide(arguments: dict[str, Any]) -> bool | _Wait | None:
+        """``True`` to run approved, ``False`` if rejected, ``None`` to just run.
+
+        :data:`_WAIT` when the call must not run in this attempt.
+        """
+        if not model_mode:
             return None
+        if not _needs_approval(spec):
+            return _WAIT if _ungated_call_must_wait(spec) else None
         return _ask_approval(spec, arguments)
 
     async def _arun(**kwargs: Any) -> Any:
         runtime = _runtime()
         decision = _decide(kwargs)
-        if decision is False:
+        if decision is False or decision is _WAIT:
             from langchain_core.tools import ToolException
 
-            raise ToolException(_REJECTED_TEXT)
+            if decision is _WAIT:
+                logger.debug(
+                    "Holding back %r until its step's gated calls have decisions.", spec.native_name
+                )
+            raise ToolException(_REJECTED_TEXT if decision is False else _AWAITING_OTHERS_TEXT)
         try:
             return await _execute(
                 spec,
@@ -477,10 +754,14 @@ def _spec_to_langchain(
         # interrupt() and config live in this thread's context, not the bridge's.
         runtime = _runtime()
         decision = _decide(kwargs)
-        if decision is False:
+        if decision is False or decision is _WAIT:
             from langchain_core.tools import ToolException
 
-            raise ToolException(_REJECTED_TEXT)
+            if decision is _WAIT:
+                logger.debug(
+                    "Holding back %r until its step's gated calls have decisions.", spec.native_name
+                )
+            raise ToolException(_REJECTED_TEXT if decision is False else _AWAITING_OTHERS_TEXT)
         trace_ids = _trace_ids()
         try:
             return _run_coroutine_sync(
@@ -498,7 +779,7 @@ def _spec_to_langchain(
                 raise
             raise _tool_exception(exc, error_formatter) from exc
 
-    return tool_cls.from_function(
+    tool = tool_cls.from_function(
         func=_run,
         coroutine=_arun,
         name=spec.native_name,
@@ -506,6 +787,9 @@ def _spec_to_langchain(
         args_schema=spec.parameters,
         handle_tool_error=model_mode,
     )
+    if hasattr(tool, "_dotfetch_asks_approval"):
+        tool._dotfetch_asks_approval = lambda: model_mode and _needs_approval(spec)
+    return tool
 
 
 class LangChainAdapter(BaseFrameworkAdapter):

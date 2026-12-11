@@ -602,9 +602,14 @@ can name the call it is for, `{"approved": True, "tool_call_id":
 request["tool_call_id"]}`, and is then only ever applied to that call. Do so
 when one `ToolNode` run holds several gated calls: LangGraph hands a node's
 resume values to whichever call asks first, so a bare `True` is refused there
-(the model is told the call needs approval and it is not run). `create_agent`
-runs each tool call as its own task, where LangGraph already asks for one value
-per interrupt (`Command(resume={interrupt.id: True, ...})`). Approval needs
+(the model is told the call needs approval and it is not run). In such a step a
+named decision is matched to its call by id, whatever order the calls ask in,
+and the run pauses once per gated call. No call in the step runs (gated or
+not) until every gated call has a decision: LangGraph re-runs the whole node
+on each resume and discards what an interrupted attempt did, so a call run
+earlier would run again. `create_agent` runs each tool call as its own task,
+where LangGraph already asks for one value per interrupt
+(`Command(resume={interrupt.id: True, ...})`). Approval needs
 a checkpointer (an interrupt can only be resumed from a checkpoint); without
 one, or outside a graph, the model is told the call needs approval and it is not
 run. `error_formatter=fn` rewrites failure text; `error_mode="raise"` opts out
