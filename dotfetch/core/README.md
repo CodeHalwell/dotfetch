@@ -14,7 +14,9 @@ framework integrations) ultimately flows through these building blocks.
   re-ranking, namespace filtering, and health-aware scoring to return the top-k `ScoredTool`
   candidates for a query. The weights mirror Phase 3 controls (semantic similarity vs. health).
 - `executor.py`: Defines the `ExecutionEngine`, which validates arguments, enforces timeouts,
-  performs retries with backoff, and tracks circuit breaker state per tool. Execution is telemetry
+  performs retries with backoff (a timed-out call only if the tool is `idempotent`), and tracks
+  circuit breaker state per tool. A handler raises `ToolInputError` when the arguments are at
+  fault, which is neither retried nor held against the tool. Execution is telemetry
   aware, emitting spans/events via the configured telemetry adapter.
 - `registry.py`: A simple registry that maps tool names to callables and `ToolDefinition` metadata.
   It is kept separate from the router to allow dynamic providers (e.g., MCP/A2A) to populate tools

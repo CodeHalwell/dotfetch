@@ -10,6 +10,7 @@ import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from dotfetch.schema.base import redact_url
 from dotfetch.schema.execution import ExecutionStatus, ToolResult
 from dotfetch.schema.tool import ToolSource
 
@@ -40,7 +41,8 @@ class A2AExecutor:
 
     @staticmethod
     def _client_key(namespace: str, agent_name: str, url: str) -> str:
-        return f"{namespace}.{agent_name}@{url.rstrip('/')}"
+        # Redacted, because a tool's metadata carries the redacted form.
+        return f"{namespace}.{agent_name}@{redact_url(url.rstrip('/'))}"
 
     def register_config(self, config: Any) -> None:
         """Remember an agent's config so its clients are built with its headers.
@@ -52,6 +54,10 @@ class A2AExecutor:
         if self._configs.get(key) != config:
             self._configs[key] = config
             self._clients.pop(key, None)
+
+    def config_for(self, namespace: str, agent_name: str, url: str) -> Any:
+        """The config registered for an agent, or ``None``."""
+        return self._configs.get(self._client_key(namespace, agent_name, url))
 
     async def close(self) -> None:
         """Close all cached A2A clients and their persistent connections."""
@@ -109,6 +115,35 @@ class A2AExecutor:
 
         return self._clients[client_key]
 
+    async def run_task(
+        self,
+        tool: ToolDefinition,
+        arguments: dict[str, Any],
+        *,
+        trace_id: str = "unknown",
+        timeout_s: float | None = None,
+    ) -> Any:
+        """Send the task and return the agent's answer, raising on failure.
+
+        Raises:
+            TimeoutError: If the agent did not answer in time
+            RuntimeError: If the agent refused or failed the task
+            ValueError: If the tool or its arguments cannot make a task
+        """
+        client = self._get_client(tool)
+        skill_id = tool.metadata.get("skill_id")
+        if not skill_id:
+            raise ValueError(f"Tool {tool.name} missing skill_id metadata")
+        if "query" not in arguments:
+            raise ValueError("Missing required argument: query")
+        options = {} if timeout_s is None else {"timeout_s": timeout_s}
+        return await client.send_task(
+            skill_id=skill_id,
+            query=arguments["query"],
+            metadata={"trace_id": trace_id},
+            **options,
+        )
+
     async def execute(
         self,
         tool: ToolDefinition,
@@ -132,26 +167,7 @@ class A2AExecutor:
         started_at = datetime.now(timezone.utc)
 
         try:
-            # Get A2A client
-            client = self._get_client(tool)
-
-            # Extract skill_id from metadata
-            skill_id = tool.metadata.get("skill_id")
-            if not skill_id:
-                raise ValueError(f"Tool {tool.name} missing skill_id metadata")
-
-            # Extract query from arguments
-            if "query" not in call.arguments:
-                raise ValueError("Missing required argument: query")
-            query = call.arguments["query"]
-
-            # Send task to A2A agent
-            result = await client.send_task(
-                skill_id=skill_id,
-                query=query,
-                metadata={"trace_id": trace_id},
-            )
-
+            result = await self.run_task(tool, call.arguments, trace_id=trace_id)
             completed_at = datetime.now(timezone.utc)
 
             return ToolResult(

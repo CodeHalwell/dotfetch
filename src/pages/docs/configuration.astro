@@ -10,13 +10,24 @@ import CodeBlock from '../../components/CodeBlock.astro';
 from dotfetch.schema.config import DotFetchConfig
 
 config = DotFetchConfig(
-    vector_store={"provider": "lancedb", "path": ".dotfetch/tools.lance"},
-    embedder={"provider": "nomic"},
-    routing={"score_threshold": 0.5, "use_llm_for_intent": False},
+    vector_store={"type": "lancedb", "db_path": ".dotfetch/lancedb"},
+    embedder={"type": "nomic"},
+    routing={"use_llm_for_intent": False},
     execution={"default_timeout_ms": 30000, "max_retries": 2},
-    telemetry={"provider": "console"},
+    telemetry={"type": "console"},
 )
 fetcher = DotFetch(config=config)`} />
+
+  <h2>Retries and timeouts</h2>
+  <p>A failed call is retried up to <code>max_retries</code> times. A call that timed out is not, because it may still be running or have done its work, unless the tool is registered with <code>idempotent=True</code>. Raise <code>ToolInputError</code> from a handler when the arguments are at fault: the call fails at once and does not count towards the circuit breaker.</p>
+  <CodeBlock lang="python" code={`from dotfetch import ToolInputError
+
+@fetcher.register(idempotent=True)
+async def get_order(order_id: str) -> dict:
+    """Look up an order by its id."""
+    if not order_id.startswith("ord_"):
+        raise ToolInputError("order ids start with ord_")
+    return await orders.get(order_id)`} />
 
   <h2>Common extras</h2>
   <CodeBlock lang="bash" code={`uv add "dotfetch[openai]"          # OpenAI, Azure OpenAI, OpenRouter

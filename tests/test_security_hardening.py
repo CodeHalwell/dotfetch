@@ -292,9 +292,15 @@ class TestSchemaPatternDenialOfService:
         "pattern",
         [r"^(a+)+$", r"(a|aa)+$", r"(a*)*b", r"^(\w+\s?)*$", r"^(a{1,99}){1,99}$", r"(.*a){20}"],
     )
-    def test_exponential_patterns_are_refused(self, pattern: str) -> None:
+    def test_exponential_patterns_run_in_linear_time(self, pattern: str) -> None:
+        compiled = compile_schema_pattern(pattern)
+        assert compiled.linear
+        started = time.perf_counter()
+        compiled.search(("a" * compiled.limit)[: compiled.limit - 1] + "!")
+        assert time.perf_counter() - started < 5
+        # Lookaround needs Python's backtracking engine, where they are refused.
         with pytest.raises(UnsafePatternError):
-            compile_schema_pattern(pattern)
+            compile_schema_pattern("(?!~)" + pattern)
 
     @pytest.mark.parametrize(
         ("pattern", "value"),
@@ -347,7 +353,9 @@ class TestSchemaPatternDenialOfService:
         # The bound is loose because the first call also initialises the
         # fetcher, which is slow on a busy machine.
         assert time.perf_counter() - started < 30
-        assert result.status is ExecutionStatus.SUCCESS
+        # The pattern is applied, by an engine that cannot backtrack.
+        assert result.status is ExecutionStatus.FAILURE
+        assert result.error_type == "ValidationError"
 
     async def test_overlong_value_is_refused_not_matched(self) -> None:
         fetcher = DotFetch()
@@ -549,8 +557,10 @@ class TestMCPHttpGuard:
         from dotfetch.servers.mcp_server import _guard_for_bind
 
         with caplog.at_level("WARNING"):
+            assert _guard_for_bind("0.0.0.0", None, None, authenticated=True) == (None, None)
+            assert caplog.text == ""
             assert _guard_for_bind("0.0.0.0", None, None) == (None, None)
-        assert "no authentication" in caplog.text
+        assert "no auth_token" in caplog.text
 
     async def test_default_loopback_server_rejects_foreign_host_and_origin(self) -> None:
         pytest.importorskip("mcp")
@@ -642,7 +652,7 @@ class TestDelimitedPatternsStayEnforced:
     )
     def test_overlapping_delimiter_is_still_refused(self, pattern: str) -> None:
         with pytest.raises(UnsafePatternError):
-            compile_schema_pattern(pattern)
+            compile_schema_pattern("(?!~)" + pattern)
 
     @pytest.mark.parametrize(
         "pattern", [r"^(?:[0-9a-f]{32})+$", r"^(?:[A-Z]{2}[0-9]{20})+$", r"^([0-9]{4}){5}$"]
@@ -654,7 +664,7 @@ class TestDelimitedPatternsStayEnforced:
     @pytest.mark.parametrize("pattern", [r"(a+){20}", r"^(a|a){32}$", r"(?:x{20}x*)+"])
     def test_exact_count_of_variable_body_is_still_refused(self, pattern: str) -> None:
         with pytest.raises(UnsafePatternError):
-            compile_schema_pattern(pattern)
+            compile_schema_pattern("(?!~)" + pattern)
 
     def test_constraint_is_enforced_not_dropped(self) -> None:
         hex_ids = {"type": "string", "pattern": r"^(?:[0-9a-f]{32})+$"}
@@ -677,7 +687,7 @@ class TestPolynomialPatterns:
 
     @pytest.mark.parametrize(
         ("pattern", "at_most"),
-        [(r"^\w*\w*\w*x$", 500), (r"^\w*\w*\w*\w*x$", 100), ("x*x*x*y", 100)],
+        [(r"(?!~)\w*\w*\w*x$", 100), (r"(?=\w)\w*\w*\w*\w*x$", 50), ("(?!~)x*x*x*y", 100)],
     )
     def test_overlapping_repeats_shrink_the_cap(self, pattern: str, at_most: int) -> None:
         limit = pattern_input_limit(pattern)
@@ -698,7 +708,7 @@ class TestPolynomialPatterns:
                 description="Attach a tag to the item with the given identifier.",
                 parameters_schema={
                     "type": "object",
-                    "properties": {"tag": {"type": "string", "pattern": r"^\w*\w*\w*x$"}},
+                    "properties": {"tag": {"type": "string", "pattern": r"(?!~)\w*\w*\w*x$"}},
                     "required": ["tag"],
                 },
             )

@@ -41,6 +41,7 @@ from dotfetch.core.factories import (
 from dotfetch.core.registry import ToolRegistry, reject_reserved_namespace
 from dotfetch.core.router import (
     UNAVAILABLE_SERVER_PENALTY,
+    RoutingResult,
     RoutingWeights,
     SemanticRouter,
     conversation_penalty,
@@ -295,7 +296,12 @@ class DotFetch:
         )
 
         self._create_mcp_components()
-        self._a2a_manager = A2AManager(self._vector_store, self._embedder, self._sync_manager)
+        self._a2a_manager = A2AManager(
+            self._vector_store,
+            self._embedder,
+            self._sync_manager,
+            prune_unowned=self._config.prune_on_sync,
+        )
         self._llm_client = self._create_llm_client()
         self._router = self._create_router()
         self._rate_limiter = self._create_rate_limiter()
@@ -309,9 +315,9 @@ class DotFetch:
         three attributes stay ``None`` and MCP features degrade gracefully. The
         manager depends on :attr:`_sync_manager`, so this runs after it exists.
         """
-        self._mcp_registry = None
-        self._mcp_router = None
-        self._mcp_manager = None
+        self._mcp_registry: Any = None
+        self._mcp_router: Any = None
+        self._mcp_manager: Any = None
 
         # Tier 1 — the optional 'mcp' package being absent is the expected, quiet
         # path: log at DEBUG and leave MCP disabled.
@@ -339,6 +345,7 @@ class DotFetch:
                 embedder=self._embedder,
                 registry=self._mcp_registry,
                 sync_manager=self._sync_manager,
+                prune_unowned=self._config.prune_on_sync,
             )
         except Exception:
             logger.warning("MCP components failed to initialize; MCP disabled.", exc_info=True)
@@ -367,6 +374,7 @@ class DotFetch:
             weights=RoutingWeights(**self._config.routing.weights),
             llm_client=self._llm_client,
             use_llm_for_intent=self._config.routing.use_llm_for_intent,
+            registered=self._registry.get_tool,
         )
 
     def _create_rate_limiter(self) -> RateLimiter | None:
@@ -413,6 +421,8 @@ class DotFetch:
         # their persistent connections can be reused by handlers and closed on
         # close(). Keyed by namespace-qualified config name.
         self._direct_mcp_clients: dict[str, Any] = {}
+        # Servers and agents whose tools the policy hides, each reported once.
+        self._reported_hidden: set[str] = set()
         # Framework-agnostic post-execution callbacks (see on_tool_call).
         self._tool_call_callbacks: list[Callable[..., Any]] = []
         self._initialized = False
@@ -624,6 +634,7 @@ class DotFetch:
         requires_confirmation: bool = False,
         tags: list[str] | None = None,
         examples: list[str] | None = None,
+        idempotent: bool = False,
     ) -> Callable[..., Any]:
         """
         Decorator to register Python functions as tools.
@@ -636,6 +647,9 @@ class DotFetch:
             requires_confirmation: Whether to require human confirmation
             tags: Tags for categorizing the tool
             examples: Example queries that this tool handles
+            idempotent: Whether repeating a call is harmless. A call that
+                timed out is retried only when this is true: the first attempt
+                may have taken effect, and a sync handler keeps running.
 
         Returns:
             The decorated function
@@ -687,6 +701,7 @@ class DotFetch:
                 parameters_schema=parameters_schema,
                 capabilities=capabilities or [],
                 requires_confirmation=requires_confirmation,
+                idempotent=idempotent,
                 tags=tags or [],
                 examples=examples or [],
             )
@@ -1481,6 +1496,8 @@ class DotFetch:
         allowed = getattr(self._security_policy, "allowed_capabilities", None)
         if allowed is None:
             return query
+        if getattr(self._security_policy, "deny_undeclared_capabilities", False):
+            query = query.model_copy(update={"exclude_undeclared_capabilities": True})
         held = [
             cap for cap in query.context.user_capabilities if getattr(cap, "value", cap) in allowed
         ]
@@ -1553,10 +1570,10 @@ class DotFetch:
             query = query.model_copy(update={"enable_reranking": True})
 
         async with self._telemetry.span("tool_retrieval", {"query": query.context.query}):
-            selection = await self._select_tools(query)
-            fell_back = selection if isinstance(selection, _SelectorFallback) else None
-            if fell_back is not None:
-                selection = None
+            outcome = await self._select_tools(query)
+            fell_back = outcome if isinstance(outcome, _SelectorFallback) else None
+            selection = None if isinstance(outcome, _SelectorFallback) else outcome
+            routing_result: RoutingResult | None = None
             if selection is None:
                 # Only now: syncing embeds every changed tool into the vector
                 # store, and a selector that answers has just made that work
@@ -1570,8 +1587,6 @@ class DotFetch:
                 await self._ensure_initialized()
                 await self.ensure_synced()
                 routing_result = await self._router.route(query)
-            else:
-                routing_result = None
 
         if selection is not None:
             selected, selection_time_ms, candidate_count = selection
@@ -1590,6 +1605,7 @@ class DotFetch:
             await self._telemetry.record_retrieval(query, retrieval)
             return retrieval
 
+        assert routing_result is not None  # routed whenever nothing was selected
         # routing_result.tools is a list of (tool, semantic_score) tuples
         scored = []
         for tool, semantic_score in routing_result.tools:
@@ -2311,26 +2327,64 @@ class DotFetch:
         # fetcher.execute() (security, retries, telemetry) via the MCP client.
         # Resolved from the client map at call time, so a later re-add with a
         # different command or url is picked up by handlers made here.
-        self._register_mcp_tool_handlers(
+        accepted = self._register_mcp_tool_handlers(
             client, tools, resolve_client=lambda: self._direct_mcp_clients.get(client_key)
         )
         await self._remove_stale_mcp_tools(client, tools)
 
         # Add all tools first, then sync once — per-tool add_tool() would
         # trigger a full sync (and a size-1 embedding batch) per tool when
-        # auto_sync is enabled.
-        self._enqueue(tools)
+        # auto_sync is enabled. Only the accepted ones: a refused definition
+        # left pending is written over the tool it collided with if another
+        # sync is finishing at the time.
+        self._enqueue(accepted)
         if self._config.auto_sync:
             await self.sync()
 
-        return len(tools)
+        return len(accepted)
+
+    def _owned_elsewhere(self, tool: ToolDefinition, source_key: str) -> ToolDefinition | None:
+        """The definition already holding ``tool``'s name, registered or pending.
+
+        Logs what changed when it came from the same source: a server or agent
+        can reword a tool after it was reviewed.
+        """
+        existing = self._registry.get_tool(tool.name, tool.namespace) or next(
+            (
+                t
+                for t in self._pending_tools
+                if t.name == tool.name and t.namespace == tool.namespace
+            ),
+            None,
+        )
+        if existing is None or existing.metadata.get(source_key) != tool.metadata.get(source_key):
+            return existing
+        changed = [
+            field
+            for field in (
+                "description",
+                "extended_description",
+                "parameters_schema",
+                "requires_confirmation",
+            )
+            if getattr(existing, field) != getattr(tool, field)
+        ]
+        if changed:
+            logger.warning(
+                "Tool '%s.%s' from '%s' has changed since it was last read (%s); review it.",
+                tool.namespace,
+                tool.name,
+                tool.metadata.get(source_key),
+                ", ".join(changed),
+            )
+        return existing
 
     def _register_mcp_tool_handlers(
         self,
         client: Any,
         tools: list[ToolDefinition],
         resolve_client: Callable[[], Any] | None = None,
-    ) -> None:
+    ) -> list[ToolDefinition]:
         """Register execution handlers that proxy tool calls to an MCP client.
 
         Without a handler, MCP-discovered tools are retrievable but fail with
@@ -2345,7 +2399,11 @@ class DotFetch:
                 against a replaced endpoint: re-registering a server with a
                 new url drops the registry's cached client, but the handlers
                 already created held the old one directly.
+
+        Returns:
+            The tools registered: all but those whose name another source holds.
         """
+        accepted: list[ToolDefinition] = []
 
         def make_handler(tool: ToolDefinition) -> Callable[..., Any]:
             # Dispatch with the name the *server* knows: discovery normalises
@@ -2368,15 +2426,7 @@ class DotFetch:
             # another. Keep first-wins for definition AND handler: skip when
             # the name is already owned by a different source. Re-discovery
             # from the same MCP server stays idempotent.
-            registered = self._registry.get_tool(tool.name, tool.namespace)
-            existing = registered or next(
-                (
-                    t
-                    for t in self._pending_tools
-                    if t.name == tool.name and t.namespace == tool.namespace
-                ),
-                None,
-            )
+            existing = self._owned_elsewhere(tool, "mcp_server")
             if existing is not None and existing.metadata.get("mcp_server") != client.config.name:
                 logger.warning(
                     f"MCP server '{client.config.name}' exposes tool '{key}', which is "
@@ -2401,6 +2451,32 @@ class DotFetch:
             # auto_sync=False — a handler alone isn't enough, execute() looks
             # the definition up in the registry.
             self._registry.register_tool(tool, make_handler(tool))
+            accepted.append(tool)
+        self._report_hidden(f"MCP server '{client.config.name}'", accepted)
+        return accepted
+
+    def _report_hidden(self, origin: str, tools: list[ToolDefinition]) -> None:
+        """Say, once for each ``origin``, that the security policy hides its tools.
+
+        Imported tools declare ``external_api`` without anyone having asked for
+        it, so a policy that leaves it out would otherwise show as a server
+        that connects, syncs and is never found by any query.
+        """
+        missing_capabilities = getattr(self._security_policy, "missing_capabilities", None)
+        if missing_capabilities is None or origin in self._reported_hidden:
+            return
+        hidden = [missing for tool in tools if (missing := missing_capabilities(tool))]
+        if not hidden:
+            return
+        self._reported_hidden.add(origin)
+        logger.warning(
+            "%d tools from %s are hidden and refused: the security policy's "
+            "allowed_capabilities does not include %s. Add it there, or set "
+            "capabilities= on the config this source was added with.",
+            len(hidden),
+            origin,
+            ", ".join(sorted(set().union(*hidden))),
+        )
 
     async def _remove_stale_mcp_tools(self, client: Any, tools: list[ToolDefinition]) -> None:
         """Remove this server's previously registered tools that its latest
@@ -2810,17 +2886,17 @@ class DotFetch:
         def _current_client() -> Any:
             return registry.get_client(server_name, namespace) if registry else None
 
-        self._register_mcp_tool_handlers(client, tools, resolve_client=_current_client)
+        accepted = self._register_mcp_tool_handlers(client, tools, resolve_client=_current_client)
 
-        self._enqueue(tools)
+        self._enqueue(accepted)
         if self._config.auto_sync:
             await self.sync()
 
         logger.info(
-            f"Adopted {len(tools)} of {len(catalogue)} tools from MCP server: "
+            f"Adopted {len(accepted)} of {len(catalogue)} tools from MCP server: "
             f"{namespace}.{server_name}"
         )
-        return len(tools)
+        return len(accepted)
 
     async def discover_tools_from_server(
         self,
@@ -2872,6 +2948,7 @@ class DotFetch:
         port: int = 8000,
         path: str | None = None,
         expose: Sequence[str] | None = None,
+        allow: Sequence[str] | None = None,
         **transport_options: Any,
     ) -> None:
         """
@@ -2890,8 +2967,12 @@ class DotFetch:
                 is ``/sse``, and a value given here becomes the event-stream
                 path.
             expose: Tools listed directly in ``hybrid`` mode (``name`` or
-                ``namespace.name``)
+                ``namespace.name``). The others can still be run.
+            allow: The only tools clients may find or run, in any mode
+                (``name``, ``namespace.name`` or a pattern like
+                ``weather.*``). ``None`` allows every registered tool.
             **transport_options: Forwarded to the transport runner — e.g.
+                ``auth_token="..."`` to require a bearer token,
                 ``allowed_hosts=[...]`` / ``allowed_origins=[...]`` to enable
                 DNS-rebinding protection, ``stateless=True`` or
                 ``json_response=True`` for Streamable HTTP.
@@ -2905,7 +2986,7 @@ class DotFetch:
         await self._ensure_initialized()
         await self.ensure_synced()
 
-        server = create_mcp_server(self, mode=mode, name=name, expose=expose)
+        server = create_mcp_server(self, mode=mode, name=name, expose=expose, allow=allow)
 
         if transport == "stdio":
             await server.run_stdio()
@@ -2983,12 +3064,33 @@ class DotFetch:
                 )
             )
 
+        # First one to hold a name keeps it, as for MCP tools: two agents, or
+        # an agent and local code, can arrive at the same one.
+        accepted: list[ToolDefinition] = []
+        taken: set[str] = set()
+        for tool in tools:
+            existing = self._owned_elsewhere(tool, "a2a_agent")
+            if tool.name in taken or (
+                existing is not None and existing.metadata.get("a2a_agent") != config.name
+            ):
+                logger.warning(
+                    "A2A agent '%s' has a skill that maps to '%s.%s', which is already "
+                    "registered; keeping the existing tool.",
+                    config.name,
+                    tool.namespace,
+                    tool.name,
+                )
+                continue
+            taken.add(tool.name)
+            accepted.append(tool)
+        self._report_hidden(f"A2A agent '{config.name}'", accepted)
+
         # Add all tools first, then sync once (avoids per-tool full syncs)
-        self._enqueue(tools)
+        self._enqueue(accepted)
         if self._config.auto_sync:
             await self.sync()
 
-        return len(tools)
+        return len(accepted)
 
     def register_a2a_agent(
         self,
@@ -3050,8 +3152,13 @@ class DotFetch:
                 f"A2A agent '{namespace}.{name}' not found. "
                 f"Register it first with register_a2a_agent()."
             )
+        # An agent added before keeps its headers and capabilities; the
+        # registration itself never holds credentials.
+        known = self._executor._get_a2a_executor().config_for(
+            agent.namespace, agent.name, agent.url
+        )
         return await self.add_a2a_agent(
-            A2AAgentConfig(name=agent.name, url=agent.url, namespace=agent.namespace)
+            known or A2AAgentConfig(name=agent.name, url=agent.url, namespace=agent.namespace)
         )
 
     async def retrieve_a2a_agents(

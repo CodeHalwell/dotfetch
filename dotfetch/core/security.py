@@ -23,6 +23,55 @@ if TYPE_CHECKING:
     from dotfetch.schema.tool import ToolCapability, ToolDefinition
 
 
+#: Schemes whose URLs some clients (browsers, curl) read even without ``//``.
+_SPECIAL_SCHEMES = r"(?:https?|wss?|ftps?|file)"
+
+#: Where a URL can start inside a longer text: any ``scheme://``, the sloppy
+#: spellings of the special schemes, or a protocol-relative ``//host``. The
+#: last needs something host-like after it, so an inline comment is not a URL.
+#: Repeats are bounded so a long run of letters is not rescanned from each one.
+_URL_START = re.compile(
+    r"[a-z][a-z0-9+.\-]{1,31}://"
+    rf"|{_SPECIAL_SCHEMES}:[/\\]+"
+    r"|//(?=[a-z0-9][-a-z0-9@:%._+~#=]{0,256}\.(?:[a-z][a-z0-9-]{1,62}|[0-9]{1,3})\b"
+    r"|localhost\b|\[[0-9a-f.]*:[0-9a-f:.]*\])",
+    re.IGNORECASE,
+)
+
+#: A whole argument that a client would read as one URL: nothing but
+#: punctuation, or the ``URL:`` prefix urllib strips, comes before the scheme.
+_WHOLE_URL = re.compile(
+    r"[\W_]*?(?:url:)?"
+    rf"([a-z][a-z0-9+.\-]{{1,31}}://|{_SPECIAL_SCHEMES}:[/\\]*|//(?=\S))([^/?#]*)",
+    re.IGNORECASE,
+)
+
+#: How far a URL runs when picked out of text, and how far its authority runs
+#: for a client that is handed the text up to the next space.
+_URL_TEXT = re.compile(r"[^\s\"'<>]*")
+_RELATIVE_URL_TEXT = re.compile(r"[-a-zA-Z0-9()@:%_+.~#?&/=\[\]]*")
+_AUTHORITY_TEXT = re.compile(r"[^\s/?#]*")
+
+#: A ``data:`` URI, as opposed to the word "data" followed by a colon.
+_DATA_URI = re.compile(
+    r"(?<![a-z0-9_])data:\s*(?:application|audio|example|font|image|message|model|multipart|text"
+    r"|video|x-[a-z0-9-]{1,32})/[a-z0-9.+-]{1,128}\s*[;,]"
+    r"|\A\s*data:[^\s,]{0,256},",
+    re.IGNORECASE,
+)
+
+
+def _match_end(pattern: re.Pattern[str], text: str, position: int) -> int:
+    """Where ``pattern``, which can match nothing, stops matching at ``position``."""
+    found = pattern.match(text, position)
+    return found.end() if found is not None else position
+
+
+_HOST_LIKE = re.compile(r"[\w.-]+|\[[^\]]*\]")
+#: Ends in something that can be a top-level domain, whatever comes before it.
+_ENDS_IN_TLD = re.compile(r"[.\u3002\uff0e\uff61][^\W\d_][\w-]*[.\u3002\uff0e\uff61]*\Z")
+
+
 class ConfirmationRequiredError(Exception):
     """Raised when a tool requires human confirmation."""
 
@@ -112,28 +161,38 @@ class SecurityPolicy:
         allowed_domains: list[str] | None = None,
         max_requests_per_minute: int = 60,
         allowed_capabilities: typing.Iterable[ToolCapability | str] | None = None,
+        *,
+        deny_undeclared_capabilities: bool = False,
     ) -> None:
         """
         Initialize security policy.
 
         Args:
-            require_confirmation: List of tool name patterns requiring confirmation
-            allowed_domains: List of allowed domains for external API access
+            require_confirmation: Tool name patterns requiring confirmation.
+                ``None`` (the default) uses ``delete_*``, ``payment_*``,
+                ``drop_*`` and ``refund_*``; an empty list means no patterns.
+            allowed_domains: Hosts that URLs in arguments may name. ``None``
+                or an empty list places no restriction. ``*.example.com``
+                matches the domain and its subdomains.
             max_requests_per_minute: Maximum requests per minute
             allowed_capabilities: The capabilities callers of this fetcher
                 hold. ``None`` (the default) places no restriction. Any other
                 value -- an empty list included, which grants nothing -- makes
                 the executor refuse a tool that declares a capability outside
                 it, and hides such tools from retrieval. A tool declaring no
-                capabilities is unaffected, so label the tools you mean to
-                restrict.
+                capabilities is unaffected unless
+                ``deny_undeclared_capabilities`` is set. Tools imported from
+                MCP servers and A2A agents declare ``external_api`` by default.
+            deny_undeclared_capabilities: With ``allowed_capabilities`` set,
+                also refuse and hide tools that declare no capabilities.
         """
-        self.require_confirmation = require_confirmation or [
-            "delete_*",
-            "payment_*",
-            "drop_*",
-            "refund_*",
-        ]
+        # ``is None``, not falsiness: an explicit empty list used to bring the
+        # default patterns back.
+        self.require_confirmation: list[str] = (
+            ["delete_*", "payment_*", "drop_*", "refund_*"]
+            if require_confirmation is None
+            else list(require_confirmation)
+        )
         self.allowed_domains = allowed_domains or []
         self.max_requests_per_minute = max_requests_per_minute
         self._request_timestamps: list[float] = []
@@ -142,16 +201,21 @@ class SecurityPolicy:
             if allowed_capabilities is None
             else frozenset(getattr(cap, "value", cap) for cap in allowed_capabilities)
         )
+        self.deny_undeclared_capabilities = deny_undeclared_capabilities
 
     def missing_capabilities(self, tool: ToolDefinition) -> list[str]:
         """Capabilities ``tool`` declares that this policy does not grant.
 
         Empty when the policy places no capability restriction, or when the
         tool needs nothing beyond what is granted. The executor refuses a call
-        for which this is non-empty; retrieval leaves such tools out.
+        for which this is non-empty; retrieval leaves such tools out. With
+        ``deny_undeclared_capabilities``, a tool that declares nothing is
+        reported as missing ``"undeclared"``.
         """
         if self.allowed_capabilities is None:
             return []
+        if not tool.capabilities and self.deny_undeclared_capabilities:
+            return ["undeclared"]
         return sorted(
             value
             for value in (getattr(cap, "value", cap) for cap in tool.capabilities)
@@ -217,7 +281,7 @@ class SecurityPolicy:
         # which the caller controls.
         now: float | None = None
         if self.max_requests_per_minute > 0:
-            now = time.time()
+            now = time.monotonic()
             # Drop expired timestamps from the front; the list is chronological.
             split_idx = 0
             for t in self._request_timestamps:
@@ -287,7 +351,7 @@ class SecurityPolicy:
         """
         if self.max_requests_per_minute <= 0:
             return None
-        now = time.time()
+        now = time.monotonic()
         recent = sum(1 for stamp in self._request_timestamps if now - stamp < 60)
         if recent >= self.max_requests_per_minute:
             return (
@@ -297,43 +361,104 @@ class SecurityPolicy:
         return None
 
     def _extract_all_strings(self, data: typing.Any) -> typing.Iterator[str]:
-        """Recursively extract all string values from a data structure."""
-        if isinstance(data, str):
-            yield data
-        elif isinstance(data, (bytes, bytearray)):
-            # A URL handed over as bytes reaches the tool just the same.
-            yield bytes(data).decode("utf-8", errors="replace")
-        elif isinstance(data, dict):
-            for key, value in data.items():
-                # Keys travel to the tool too (``{"<url>": ...}`` maps).
-                if isinstance(key, (str, bytes, bytearray)):
-                    yield from self._extract_all_strings(key)
-                yield from self._extract_all_strings(value)
-        elif isinstance(data, (list, tuple, set, frozenset)):
-            for item in data:
-                yield from self._extract_all_strings(item)
+        """Every string in a data structure, however deeply it is nested.
+
+        Iterative, with visited containers remembered: arguments can be nested
+        past the recursion limit (``json.loads`` accepts it), and a
+        ``RecursionError`` here escaped ``execute()``.
+        """
+        seen: set[int] = set()
+        stack: list[typing.Any] = [data]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                yield item
+            elif isinstance(item, (bytes, bytearray)):
+                # A URL handed over as bytes reaches the tool just the same.
+                yield bytes(item).decode("utf-8", errors="replace")
+            elif isinstance(item, (dict, list, tuple, set, frozenset)):
+                if id(item) in seen:
+                    continue
+                seen.add(id(item))
+                if isinstance(item, dict):
+                    # Keys travel to the tool too (``{"<url>": ...}`` maps).
+                    stack.extend(item.keys())
+                    stack.extend(item.values())
+                else:
+                    stack.extend(item)
 
     def _extract_domains(self, value: str) -> set[str]:
-        """Extract potential domains from a string value."""
-        domains = set()
+        """Every host a tool could connect to because of ``value``.
 
-        # Match URLs with explicit protocol schemes (http, https, ftp, ftps)
-        # and protocol-relative URLs (//example.com/path) securely,
-        # avoiding matching inline comments
-        url_pattern = r"(?:https?|ftps?|file)://[^\s\"\'<>]+|//(?:[a-zA-Z0-9][-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}|localhost)\b[-a-zA-Z0-9()@:%_\+.~#?&//=]*"
-        for url_match in re.finditer(url_pattern, value, re.IGNORECASE):
-            domains.update(self._hosts_for_url(url_match.group(0)))
+        A tool either hands the whole argument to an HTTP client or picks URLs
+        out of it, and the two disagree about where a URL ends. Text stops at
+        a space or a quote; a client reads on, and takes the host after the
+        last ``@``. So each URL is read both ways, and the caller requires all
+        the resulting hosts to be allowed.
+        """
+        hosts: set[str] = set()
 
-        # Block data URIs that reference external resources
-        if re.search(r"data:\s*[^;,]+", value, re.IGNORECASE) and "data:" in value.lower():
-            # data URIs themselves don't have domains, but flag if used
-            # in combination with domain references
-            domains.add("<invalid_domain>")
+        position = 0
+        while (start := _URL_START.search(value, position)) is not None:
+            prefix = start.group(0)
+            url_text = _RELATIVE_URL_TEXT if prefix == "//" else _URL_TEXT
+            url_end = _match_end(url_text, value, start.end())
+            if url_end > start.end() or prefix.lower().startswith("file:"):
+                hosts.update(self._hosts_for_url(value[start.start() : url_end]))
+            authority_end = _match_end(_AUTHORITY_TEXT, value, start.end())
+            if authority_end > url_end:
+                hosts.update(self._hosts_past_delimiters(value[start.start() : authority_end]))
+            position = url_end
+
+        # Tabs and newlines are dropped by urllib.parse, aiohttp and browsers.
+        for reading in {value, re.sub(r"[\t\r\n]", "", value)}:
+            whole = _WHOLE_URL.match(reading)
+            if whole is not None:
+                hosts.update(self._hosts_past_delimiters(whole.group(1) + whole.group(2)))
+
+        if _DATA_URI.search(value):
+            hosts.add("<invalid_domain>")
 
         # We deliberately don't extract plain strings that look like "example.com"
         # because this will flag filenames (e.g. "main.py") and block valid tool calls.
 
-        return domains
+        return hosts
+
+    @classmethod
+    def _hosts_past_delimiters(cls, url: str) -> set[str]:
+        """The host of ``url`` when nothing but ``/``, ``?`` or ``#`` ends it.
+
+        For ``http://allowed.example"@evil.example/`` that is ``evil.example``,
+        and for ``http://allowed.example"x.evil.example/`` it is the whole odd
+        name, which a wildcard DNS record under ``evil.example`` answers.
+
+        Ordinary prose reaches this too (``https://a.example is down``), so a
+        reading that names nothing resolvable is dropped rather than denied.
+        """
+        hosts: set[str] = set()
+        variants, _ = cls._url_readings(url)
+        for candidate in variants:
+            scheme, rest = "", candidate
+            if not candidate.startswith("//"):
+                scheme, _, rest = candidate.partition(":")
+            if scheme.strip().lower() == "file":
+                if rest[:1].strip():
+                    hosts.add("<invalid_domain>")
+                continue
+            authority = re.split(r"[/?#]", rest.lstrip("/"), maxsplit=1)[0]
+            userinfo, at, host = authority.rpartition("@")
+            named = re.sub(r":[0-9]*\Z", "", host)
+            if at:
+                hosts.add(cls._normalise_host(named))
+            elif _ENDS_IN_TLD.search(named) or (scheme and _HOST_LIKE.fullmatch(named)):
+                hosts.add(cls._normalise_host(named))
+        return hosts
+
+    @staticmethod
+    def _normalise_host(host: str) -> str:
+        """Lower-case ``host`` without brackets or a trailing dot."""
+        # A trailing dot names the same host; clients accept both.
+        return host.strip().strip("[]").rstrip(".").lower() or "<invalid_domain>"
 
     @staticmethod
     def _hosts_for_url(url: str) -> set[str]:
@@ -355,19 +480,8 @@ class SecurityPolicy:
         a denial rather than a bypass.
         """
         hosts: set[str] = set()
-        variants: list[str] = []
-        current = url
-        for _ in range(6):
-            for candidate in (current, current.replace("\\", "/")):
-                if candidate not in variants:
-                    variants.append(candidate)
-            decoded = urllib.parse.unquote(current)
-            if decoded == current:
-                break
-            current = decoded
-        else:
-            # Still changing after six rounds: nothing legitimate is encoded
-            # that deeply, and the next layer is one we have not looked at.
+        variants, settled = SecurityPolicy._url_readings(url)
+        if not settled:
             hosts.add("<invalid_domain>")
 
         for candidate in variants:
@@ -384,9 +498,33 @@ class SecurityPolicy:
             if parsed.scheme.lower() == "file" or not hostname:
                 hosts.add("<invalid_domain>")
                 continue
-            # A trailing dot names the same host; clients accept both.
-            hosts.add(hostname.rstrip(".").lower() or "<invalid_domain>")
+            hosts.add(SecurityPolicy._normalise_host(hostname))
         return hosts
+
+    @staticmethod
+    def _url_readings(url: str) -> tuple[list[str], bool]:
+        """The strings a client might parse for ``url``, and whether that is all.
+
+        Raw, with backslashes as slashes, and after each round of
+        percent-decoding. The second value is ``False`` when the string is
+        still changing after six rounds: nothing legitimate is encoded that
+        deeply, and the next layer is one we have not looked at.
+        """
+        # ``http:/host`` and ``http:\\host`` name a host to browsers and curl.
+        url = re.sub(
+            rf"\A({_SPECIAL_SCHEMES}):[/\\]*", r"\1://", url, count=1, flags=re.IGNORECASE
+        )
+        variants: list[str] = []
+        current = url
+        for _ in range(6):
+            for candidate in (current, current.replace("\\", "/")):
+                if candidate not in variants:
+                    variants.append(candidate)
+            decoded = urllib.parse.unquote(current)
+            if decoded == current:
+                return variants, True
+            current = decoded
+        return variants, False
 
     def _is_domain_allowed(self, domain: str) -> bool:
         """Check if a domain matches the allowed list."""

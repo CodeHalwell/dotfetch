@@ -1,0 +1,43 @@
+name: Dependency audit
+
+# Reports known advisories in the locked Python and npm dependencies. It never
+# fails: many are held back by the conflicts recorded in pyproject.toml, so an
+# advisory is a prompt to look, not a broken build. Read the run's summary.
+on:
+  schedule:
+    - cron: "23 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Audit the Python lock
+        run: |
+          uv export --frozen --no-emit-project --extra all > requirements-audit.txt
+          {
+            echo "## Python (\`uv.lock\`, extra \`all\`)"
+            uvx pip-audit --requirement requirements-audit.txt --disable-pip --format markdown || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Audit the npm lock
+        run: |
+          {
+            echo "## npm (docs site)"
+            echo '```'
+            npm audit --package-lock-only || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

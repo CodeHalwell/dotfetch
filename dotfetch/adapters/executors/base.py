@@ -17,8 +17,9 @@ class ExecutorAdapter(Protocol):
     """
     Execution backend for tools.
 
-    Implementations: DirectExecutor, SandboxExecutor, DockerExecutor,
-                     MCPExecutor, A2AExecutor, HTTPExecutor.
+    ``A2AExecutor`` is the bundled implementation. Python handlers and MCP
+    tools are run by ``ExecutionEngine`` itself, in this process: nothing here
+    sandboxes a tool.
     """
 
     @abstractmethod

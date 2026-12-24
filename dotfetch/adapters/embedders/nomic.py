@@ -43,6 +43,10 @@ class NomicEmbedder(SentenceTransformersEmbedder):
     #: unless told otherwise. Nomic's embedding models ship custom model code.
     TRUSTED_ORGANISATION = "nomic-ai/"
 
+    #: Nomic's models take their code from a sibling repository, so nothing
+    #: under the organisation's name may come from the working directory.
+    _companion_repositories = ("nomic-ai",)
+
     def __init__(
         self,
         model: str = "nomic-ai/nomic-embed-text-v1.5",

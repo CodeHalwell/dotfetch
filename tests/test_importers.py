@@ -164,6 +164,10 @@ class TestLangChainImporterStub:
         assert gtool.metadata["native_name"] == "Get Weather"
         assert gtool.metadata["return_direct"] is True
         assert gtool.metadata["framework"] == "langchain"
+        assert gtool.idempotent is False
+
+        await register_langchain_tools(fetcher, [tool], namespace="repeatable", idempotent=True)
+        assert fetcher._registry.get_tool("get_weather", "repeatable").idempotent is True
 
     async def test_tool_without_args_schema_falls_back_to_empty_object(
         self, fake_langchain, fetcher: DotFetch
@@ -371,6 +375,10 @@ class TestCrewAIImporterStub:
         assert gtool.parameters_schema["properties"]["y"]["type"] == "integer"
         assert gtool.source == ToolSource.FRAMEWORK
         assert gtool.metadata["framework"] == "crewai"
+        assert gtool.idempotent is False
+
+        await register_crewai_tools(fetcher, [tool], namespace="repeatable", idempotent=True)
+        assert fetcher._registry.get_tool("multiply_numbers", "repeatable").idempotent is True
 
     async def test_description_without_marker_falls_back_to_raw_string(
         self, fake_crewai, fetcher: DotFetch
@@ -533,6 +541,10 @@ class TestLlamaIndexImporterStub:
         # stringified ToolOutput.content.
         assert result.result == 5
         assert isinstance(result.result, int)
+        assert gtool.idempotent is False
+
+        await register_llamaindex_tools(fetcher, [tool], namespace="repeatable", idempotent=True)
+        assert fetcher._registry.get_tool("li_add", "repeatable").idempotent is True
 
     async def test_no_fn_schema_falls_back_to_default_input_schema(
         self, fake_llamaindex, fetcher: DotFetch

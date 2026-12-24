@@ -20,10 +20,14 @@ Without `--module` a three-tool demo registry is used and a note is printed on s
 - `dotfetch sync [--dry-run] [--force] [--prune]` — embed changed tools into the vector store;
   `--prune` also removes stored tools that are no longer registered.
 - `dotfetch serve-mcp [--transport stdio|http|sse] [--mode dynamic|static|hybrid]
-  [--expose TOOL ...] [--host H] [--port P] [--path PATH]` — expose the registry as an MCP server.
+  [--expose TOOL ...] [--allow TOOL ...] [--auth-token-file PATH] [--host H] [--port P]
+  [--path PATH]` — expose the registry as an MCP server.
   `stdio` is what Claude Desktop / Claude Code launch; `http` is the Streamable HTTP transport for
   remote clients. `--path` defaults to each transport's own endpoint (`/mcp` for `http`, `/sse` for
-  `sse`), and the printed address is the one the server will serve.
+  `sse`), and the printed address is the one the server will serve. `--allow` names the only tools
+  clients may find or run (`name`, `namespace.name` or a pattern); without it every registered tool
+  can be run in every mode. `--auth-token-file` makes `http` and `sse` require the token in that
+  file as `Authorization: Bearer`.
 - `dotfetch install-skill [--claude | --target DIR] [--overwrite] [--print-path]` — vendor the
   bundled Claude Skill.
 

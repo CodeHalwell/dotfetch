@@ -147,3 +147,28 @@ async def test_gated_calls_in_one_tool_node_step_run_once_over_several_resumes(s
         assert contents == {"A": "sent:a@x", "B": "sent:b@x"}
     finally:
         await fetcher.close()
+
+
+async def test_calls_sharing_an_id_are_not_run_on_one_approval():
+    """An approval names its call by id, so with a repeated id it says too little."""
+    fetcher = DotFetch(embedder=SimpleEmbedder())
+    ran: list[str] = []
+
+    @fetcher.register
+    def delete_file(path: str) -> str:
+        """Delete a file from the shared project workspace."""
+        ran.append(path)
+        return f"deleted {path}"
+
+    graph = _graph(await LangChainAdapter(fetcher).select("delete a file", limit=1))
+    calls = _ai(
+        ("X", "delete_file", {"path": "scratch.txt"}), ("X", "delete_file", {"path": "prod.db"})
+    )
+    result = await graph.ainvoke({"messages": [calls]}, THREAD)
+    if "__interrupt__" in result:
+        result = await graph.ainvoke(
+            Command(resume={"approved": True, "tool_call_id": "X"}), THREAD
+        )
+    assert ran == []
+    assert "__interrupt__" not in result
+    assert sum(isinstance(message, ToolMessage) for message in result["messages"]) == 2

@@ -103,7 +103,7 @@ Two facts from those files worth carrying everywhere:
 
    fetcher = DotFetch(security_policy=SecurityPolicy(
        require_confirmation=["delete_*", "payment_*"],   # default: delete_*, payment_*, drop_*, refund_*
-       allowed_domains=["api.example.com"],              # URLs in arguments must resolve here
+       allowed_domains=["api.example.com"],              # hosts that URLs in arguments may name
        allowed_capabilities=[ToolCapability.READ_DATA],  # default None: no restriction
    ))
 
@@ -111,7 +111,7 @@ Two facts from those files worth carrying everywhere:
    def delete_row(row_id: str) -> str: ...   # not retrieved, and refused if called
    ```
 
-   Confirmation patterns drive each framework's own approval flow (see the per-framework references). `allowed_capabilities` hides tools declaring a capability outside it from retrieval and refuses them at execution; tools that declare no capabilities are unaffected, so label the ones you mean to restrict. `[]` grants nothing. `ConversationContext.user_capabilities` narrows retrieval per user the same way.
+   Confirmation patterns drive each framework's own approval flow (see the per-framework references). `allowed_capabilities` hides tools declaring a capability outside it from retrieval and refuses them at execution; tools that declare no capabilities are unaffected, so label the ones you mean to restrict or set `deny_undeclared_capabilities=True`. Tools from MCP servers and A2A agents declare `external_api` (override with the config's `capabilities=`). `[]` grants nothing. `ConversationContext.user_capabilities` narrows retrieval per user the same way.
 
 ## Installing
 
@@ -309,11 +309,13 @@ await fetcher.serve_mcp()                                   # stdio, dynamic met
 await fetcher.serve_mcp("http", port=8000, path="/mcp")     # Streamable HTTP (remote clients)
 await fetcher.serve_mcp("sse", port=8000)                   # legacy SSE transport
 await fetcher.serve_mcp(mode="hybrid", expose=["get_weather", "billing.search"])
+await fetcher.serve_mcp("http", auth_token=token, allow=["weather.*"])   # bearer token; only these tools
 ```
 
 - `mode="dynamic"` (default) exposes two meta-tools, `find_relevant_tools` and `execute_tool` — the client semantic-searches dotfetch on demand, so its tool list stays two entries long however many tools you register (~90% smaller than `mode="static"`). `find_relevant_tools` reports each match's exact `tool_name` (qualified as `namespace.name` outside the default namespace) and JSON Schema parameters.
 - `mode="hybrid"` lists the tools named in `expose` directly *and* keeps the meta-tools for everything else — for the handful of tools a client should always see.
 - `mode="static"` lists every tool.
+- Every mode can *run* any registered tool by name; `expose` only chooses what is listed. Pass `allow=[...]` (names, `namespace.name` or patterns) to limit what clients can find and run, and `auth_token=` when serving over HTTP beyond loopback.
 - From the shell: `dotfetch serve-mcp --module my_app.tools [--transport http|sse] [--mode hybrid --expose get_weather]`. For Claude Desktop, put `{"command": "dotfetch", "args": ["serve-mcp", "--module", "my_app.tools"]}` under `mcpServers`.
 - To mount into an existing ASGI service: `create_mcp_server(fetcher).streamable_http_app("/mcp")` returns a Starlette app (keep its lifespan). Pass `allowed_hosts=[...]` / `allowed_origins=[...]` to `serve_mcp` to enable DNS-rebinding protection when binding beyond loopback.
 
@@ -565,6 +567,11 @@ This catches the headline mistakes: a tool description that names another tool (
 | `execute_tool_calls` result says a tool "was not among the tools offered" or a qualified `namespace.name` call is refused (0.28.0+) | The model named a tool outside `tools=`, or used a qualified name the schemas never carried | Expected; offer the tool this turn, or pass `namespaces=[...]` to allow a namespace |
 | A tool with `capabilities=[...]` is never retrieved and refused at execution (0.28.0+) | `SecurityPolicy(allowed_capabilities=...)` excludes one of its capabilities | Add the capability to the allow-list, or drop it from the tool |
 | A LanceDB store found nothing after upgrading to 0.28.0 | With no `db_path`, `LanceDBVectorStore` now always uses `~/.dotfetch/lancedb`, never `./.dotfetch/lancedb` | Pass `db_path=".dotfetch/lancedb"` to keep the working-directory store |
+| A timed-out tool is no longer retried (0.29.0+) | The first attempt may still be running or have done its work | Register it with `idempotent=True` if repeating it is safe |
+| MCP or A2A tools vanished after setting `allowed_capabilities` (0.29.0+) | Imported tools now declare `external_api` | Add `ToolCapability.EXTERNAL_API` to the list, or set `capabilities=` on the server's config |
+| An MCP tool asks for confirmation (0.29.0+) | Its server marks it `destructiveHint` | Approve it, or `MCPServerConfig(confirm_destructive=False)` |
+| `Model id '...' would be loaded from ... in the working directory` (0.29.0+) | A directory there has the model's name, and loading it runs its code | Run from elsewhere, or write a local model as a path (`./my-model`) |
+| `ValueError: enable_sandbox and sandbox_type were removed` (0.29.0+) | The options never did anything | Remove them; isolate the process if you need isolation |
 | Cold-start re-embeds every time | Default `InMemoryVectorStore` is ephemeral | Wrap embedder in `CachedEmbedder` or use `[lancedb]` |
 | OpenAI embedder can't reach my proxy | Custom base_url not configured | Pass `api_base=...` in `EmbedderConfig` or set `OPENAI_BASE_URL` |
 | No telemetry / INFO logs appear (0.8.0+) | Library no longer configures logging by default | Call `enable_console_logging()` or configure your own handler on the `dotfetch` logger |

@@ -6,7 +6,6 @@ Exposes dotfetch as an A2A agent with tool discovery and execution skills.
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import urllib.parse
@@ -15,12 +14,15 @@ from typing import TYPE_CHECKING, Any
 
 from dotfetch.schema.a2a import AgentCard, AgentSkill, TaskResponse
 from dotfetch.schema.execution import ToolCall
-from dotfetch.servers.guard import host_allowed
+from dotfetch.servers.guard import bearer_token_matches, host_allowed, remote_error
 
 if TYPE_CHECKING:
     from dotfetch import DotFetch
 
 logger = logging.getLogger(__name__)
+
+#: Largest ``tasks/send`` body accepted. It is parsed in memory.
+MAX_REQUEST_BYTES = 10 * 1024 * 1024
 
 
 def generate_agent_card(
@@ -140,12 +142,16 @@ def create_a2a_server(
         title="dotfetch A2A Server",
         description="Agent-to-Agent protocol server for dotfetch",
         version="1.0.0",
+        # The agent card is the public description. FastAPI's own pages are
+        # served by GET, which the token below does not cover.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
 
     # Generate agent card
     agent_card = generate_agent_card(fetcher, base_url, requires_auth=bool(auth_token))
     hosts = list(allowed_hosts) if allowed_hosts else None
-    expected_token = auth_token.encode("utf-8") if auth_token else None
 
     @app.middleware("http")
     async def guard(request: Any, call_next: Any) -> Any:
@@ -171,13 +177,13 @@ def create_a2a_server(
                 return JSONResponse(
                     {"detail": "Content-Type must be application/json"}, status_code=415
                 )
-            if expected_token is not None:
-                scheme, _, supplied = headers.get("authorization", "").partition(" ")
-                # Constant-time, so the token cannot be recovered a byte at a
-                # time from how long a refusal takes.
-                if scheme.lower() != "bearer" or not hmac.compare_digest(
-                    supplied.strip().encode("utf-8"), expected_token
-                ):
+            declared = headers.get("content-length", "")
+            if not declared.isdigit():
+                return JSONResponse({"detail": "Content-Length required"}, status_code=411)
+            if int(declared) > MAX_REQUEST_BYTES:
+                return JSONResponse({"detail": "Request too large"}, status_code=413)
+            if auth_token:
+                if not bearer_token_matches(headers.get("authorization"), auth_token or ""):
                     return JSONResponse(
                         {"detail": "Missing or invalid bearer token"},
                         status_code=401,
@@ -220,10 +226,12 @@ def create_a2a_server(
         except HTTPException:
             raise
         except Exception as e:
-            logger.error(f"Error handling A2A task: {e}")
+            # Logged, not returned: the text of an unexpected exception is
+            # about this process, and the caller may be anyone.
+            logger.error(f"Error handling A2A task: {e}", exc_info=True)
             return {
                 "jsonrpc": "2.0",
-                "error": {"code": -32603, "message": "Internal error", "data": str(e)},
+                "error": {"code": -32603, "message": "Internal error"},
                 "id": request_id,
             }
 
@@ -273,7 +281,7 @@ async def handle_tool_execution(fetcher: DotFetch, query: str) -> dict[str, Any]
         return {
             "status": result.status.value,
             "result": result.result,
-            "error": result.error,
+            "error": remote_error(result),
             "tool_name": result.tool_name,
             "latency_ms": result.latency_ms,
         }
@@ -288,7 +296,7 @@ async def handle_tool_execution(fetcher: DotFetch, query: str) -> dict[str, Any]
             ),
             "query": query,
         }
-    except Exception as e:
+    except ValueError as e:
         return {
             "status": "error",
             "error": str(e),

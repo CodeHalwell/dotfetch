@@ -53,7 +53,8 @@ from dotfetch import (
 #   report.recall_at_1 / .recall_at_k / .decline_correctness / .by_kind() / .misses()
 #   found = await calibrate_threshold(lambda t: tool_retriever(fetcher, score_threshold=t), cases)
 #       found.threshold, found.window (None = no threshold separates answers from non-answers)
-# MCP:    fetcher.serve_mcp(transport="stdio"|"http"|"sse", mode=..., expose=[...])
+# MCP:    fetcher.serve_mcp(transport="stdio"|"http"|"sse", mode=..., expose=[...],
+#             allow=["ns.*"], auth_token="...")   # allow: the only tools clients may find or run
 #         reset_sse_shutdown_latch()  -> release sse_starlette's process-global
 #           shutdown latch between servers in one process; without it a second
 #           EventSourceResponse is cancelled between headers and body (hangs).

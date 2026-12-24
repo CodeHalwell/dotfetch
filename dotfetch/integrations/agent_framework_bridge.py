@@ -574,6 +574,9 @@ def _build_callable_for_tool(
     _wrapper.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]
     _wrapper.__name__ = _wrapper.__qualname__ = spec.native_name
     _wrapper.__doc__ = tool_def.description
+    # AF sees ``native_name``, which may be an alias. Policies are written
+    # against the tool's own name, so the approval middleware reads it here.
+    _wrapper._dotfetch_tool_name = tool_def.name  # type: ignore[attr-defined]
     return _maybe_wrap_as_function_tool(_wrapper, tool_def, as_function_tool, fetcher)
 
 
@@ -887,7 +890,7 @@ class DotFetchToolBridge:
         return tools
 
     def _warn_all_candidates_filtered(
-        self, query: str, total_candidates: int, decision: RetrievalDecision
+        self, total_candidates: int, decision: RetrievalDecision
     ) -> None:
         """Log a WARNING when the threshold dropped every candidate.
 
@@ -906,10 +909,9 @@ class DotFetchToolBridge:
             threshold_repr = repr(decision.threshold)
         logger.warning(
             "DotFetchToolBridge: score_threshold %s filtered out all %d "
-            "candidates for query %r. Top scores: %s",
+            "candidates. Top scores: %s",
             threshold_repr,
             total_candidates,
-            query[:80],
             ", ".join(f"{c.name}:{c.score:.3f}" for c in decision.candidates[:5]),
         )
 
@@ -982,7 +984,7 @@ class DotFetchToolBridge:
             # If the threshold filtered everything out, surface a WARNING so
             # users don't see an "empty surface" without context.
             if result.tools and not kept_top:
-                self._warn_all_candidates_filtered(query, len(result.tools), decision)
+                self._warn_all_candidates_filtered(len(result.tools), decision)
 
             logger.debug(
                 "DotFetchToolBridge: selected %d/%d tools for query '%s'",

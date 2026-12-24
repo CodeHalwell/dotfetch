@@ -119,7 +119,7 @@ class SyncManager:
                 "Full re-sync required."
             )
             needs_full_resync = True
-        elif stored_dim and int(stored_dim) != self._vector_store.dimension:
+        elif stored_dim and str(stored_dim) != str(self._vector_store.dimension):
             logger.info(
                 f"Dimension changed from {stored_dim} to {self._vector_store.dimension}. "
                 "Full re-sync required."

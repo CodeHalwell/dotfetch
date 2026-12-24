@@ -20,6 +20,7 @@ from dotfetch.schema.base import (
     RECONSTRUCTED_STRING_FORMATS,
     compile_schema_pattern,
     describe_path,
+    expand_local_refs,
     json_identity_key,
     pattern_input_limit,
     schema_declares_null,
@@ -87,8 +88,9 @@ _EVALUATED_KEYWORDS = frozenset(
 
 #: Keywords that carry no constraint, so their presence says nothing about
 #: whether a schema can be evaluated. ``$defs``/``definitions`` belong here:
-#: they only hold subschemas for a ``$ref`` to name, and a ``$ref`` is itself
-#: unevaluated, so it is the reference that makes a schema indeterminate.
+#: they only hold subschemas for a ``$ref`` to name. Local references are
+#: expanded before validation (``expand_local_refs``), so one still present
+#: here is remote, dangling or recursive, and makes a schema indeterminate.
 _INERT_KEYWORDS = frozenset(
     {
         "$comment",
@@ -258,6 +260,15 @@ _ROOT_ASSERTIONS = (
 )
 
 
+class ToolInputError(ValueError):
+    """Raise from a tool handler when the caller's arguments are at fault.
+
+    The call fails straight away: it is not retried, because the same
+    arguments would fail again, and it does not count towards the circuit
+    breaker, because it says nothing about the tool's health.
+    """
+
+
 class ArgumentReconstructionError(ValueError):
     """An argument could not be rebuilt into the type its handler declares.
 
@@ -415,6 +426,8 @@ class ExecutionEngine:
         self._telemetry = telemetry
         self._rate_limiter = rate_limiter
         self._a2a_executor: Any = None
+        # Tools whose open circuit is being tested by a call right now.
+        self._probing: set[str] = set()
 
     def _get_a2a_executor(self) -> Any:
         """Return the shared A2A executor, constructing it on first use."""
@@ -530,6 +543,9 @@ class ExecutionEngine:
                 error=(
                     f"Tool '{tool.name}' requires capabilities this fetcher's security "
                     f"policy does not grant: {', '.join(missing_caps)}"
+                    if tool.capabilities
+                    else f"Tool '{tool.name}' declares no capabilities, and this fetcher's "
+                    "security policy refuses tools that do not"
                 ),
                 error_type="PermissionDeniedError",
             )
@@ -715,9 +731,19 @@ class ExecutionEngine:
             from dotfetch.schema.tool import ToolSource
 
             if tool.source == ToolSource.A2A_AGENT:
-                result = await self._get_a2a_executor().execute(tool, call, None)
-                await self._record(call, result)
-                return result
+                # Through the same path as a local handler, so the call's
+                # timeout, the tool's health and its circuit breaker apply.
+                executor = self._get_a2a_executor()
+                timeout_ms = self._timeout_ms(call)
+
+                async def send_task(**arguments: Any) -> Any:
+                    return await executor.run_task(
+                        tool, arguments, trace_id=trace_id, timeout_s=timeout_ms / 1000
+                    )
+
+                return await self._execute_handler_with_retries(
+                    tool, call, send_task, queued_at, trace_id, span_id, reconstruct=False
+                )
 
             # Get handler for Python functions
             handler = self._registry.get_handler(f"{tool.namespace}.{tool.name}")
@@ -785,6 +811,8 @@ class ExecutionEngine:
         handler: Callable[..., Any],
         arguments: dict[str, Any],
         timeout_ms: int,
+        *,
+        reconstruct: bool = True,
     ) -> Any:
         """Execute a handler with a timeout.
 
@@ -795,9 +823,13 @@ class ExecutionEngine:
         different loop from the one currently running, surfacing as cross-
         loop runtime errors when the executor is driven from a loop other
         than the one the fetcher was constructed on.
+
+        A worker thread cannot be cancelled: when a sync handler overruns, the
+        caller gets its timeout but the handler runs on to completion.
         """
         timeout_s = timeout_ms / 1000
-        arguments = _reconstructed(handler, arguments)
+        if reconstruct:
+            arguments = _reconstructed(handler, arguments)
 
         async def invoke() -> Any:
             # Callable instances can declare async __call__ even though the
@@ -817,6 +849,29 @@ class ExecutionEngine:
 
         return await asyncio.wait_for(invoke(), timeout=timeout_s)
 
+    def _timeout_ms(self, call: ToolCall) -> int:
+        """The call's own timeout if it set one, else the engine's default."""
+        return call.timeout_ms if "timeout_ms" in call.model_fields_set else self._default_timeout
+
+    def _retries(self, tool: ToolDefinition, call: ToolCall) -> int:
+        """How often a failed call may be repeated.
+
+        A remote agent's task is not repeated unless the caller asks or the
+        tool is marked idempotent: a failure reported by an agent does not say
+        how much of the task it had already done.
+
+        This is not consulted for a call that timed out. That is repeated only
+        if the tool is idempotent, whatever ``retry_count`` says: the first
+        attempt may still be running.
+        """
+        from dotfetch.schema.tool import ToolSource
+
+        if "retry_count" in call.model_fields_set:
+            return call.retry_count
+        if tool.source == ToolSource.A2A_AGENT and not tool.idempotent:
+            return 0
+        return self._max_retries
+
     async def _execute_handler_with_retries(
         self,
         tool: ToolDefinition,
@@ -825,25 +880,54 @@ class ExecutionEngine:
         queued_at: datetime,
         trace_id: str,
         span_id: str,
+        *,
+        reconstruct: bool = True,
     ) -> ToolResult:
-        """Execute tool handler with retries."""
+        """Execute a tool handler with retries, behind its circuit breaker.
+
+        Once an open circuit's timeout has passed, one call is let through to
+        test the tool. The rest are still refused until it has answered, so a
+        tool that is still down does not take the whole backlog at once.
+        """
+        if not tool.health.circuit_breaker_open:
+            return await self._attempt_handler(
+                tool, call, handler, queued_at, trace_id, span_id, reconstruct
+            )
+        key = f"{tool.namespace}.{tool.name}"
+        if key in self._probing:
+            return await self._circuit_open(call, queued_at, trace_id, span_id)
+        self._probing.add(key)
+        try:
+            return await self._attempt_handler(
+                tool, call, handler, queued_at, trace_id, span_id, reconstruct
+            )
+        finally:
+            self._probing.discard(key)
+
+    async def _attempt_handler(
+        self,
+        tool: ToolDefinition,
+        call: ToolCall,
+        handler: Callable[..., Any],
+        queued_at: datetime,
+        trace_id: str,
+        span_id: str,
+        reconstruct: bool,
+    ) -> ToolResult:
+        """Run the handler until it succeeds, fails for good or runs out of retries."""
         from dotfetch.core.security import PermissionDeniedError
 
-        retries = call.retry_count if "retry_count" in call.model_fields_set else self._max_retries
-        timeout_ms = (
-            call.timeout_ms if "timeout_ms" in call.model_fields_set else self._default_timeout
-        )
-        max_attempts = retries + 1
+        timeout_ms = self._timeout_ms(call)
+        max_attempts = self._retries(tool, call) + 1
         last_error: str | None = None
         last_error_type: str | None = None
+        attempt = 1
 
         for attempt in range(1, max_attempts + 1):
             started_at = datetime.now(timezone.utc)
             try:
                 result_value = await self._execute_with_timeout(
-                    handler,
-                    call.arguments,
-                    timeout_ms,
+                    handler, call.arguments, timeout_ms, reconstruct=reconstruct
                 )
                 completed_at = datetime.now(timezone.utc)
                 await self._record_success(tool, (completed_at - started_at).total_seconds() * 1000)
@@ -858,7 +942,7 @@ class ExecutionEngine:
                     completed_at=completed_at,
                     attempt=attempt,
                 )
-            except ArgumentReconstructionError as e:
+            except (ArgumentReconstructionError, ToolInputError) as e:
                 # Deterministic (retrying re-runs the same rejected parse) and
                 # reported as a validation failure: the value satisfied the JSON
                 # Schema but not the handler's declared type. Health is not
@@ -872,7 +956,9 @@ class ExecutionEngine:
                     trace_id,
                     span_id,
                     error=str(e),
-                    error_type="ValidationError",
+                    error_type=(
+                        "ToolInputError" if isinstance(e, ToolInputError) else "ValidationError"
+                    ),
                     started_at=started_at,
                     attempt=attempt,
                 )
@@ -890,9 +976,15 @@ class ExecutionEngine:
                     completed_at=completed_at,
                     attempt=attempt,
                 )
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):  # distinct before 3.11
                 last_error = "Execution timed out"
                 last_error_type = "TimeoutError"
+                # Nobody knows what a timed-out attempt did, and a sync
+                # handler is still running in its thread. Repeating it can
+                # charge a card or send an email again, so only a tool that
+                # says repeats are harmless is retried.
+                if not tool.idempotent:
+                    break
             except Exception as e:
                 last_error = str(e)
                 last_error_type = type(e).__name__
@@ -916,7 +1008,7 @@ class ExecutionEngine:
             error=last_error,
             error_type=last_error_type,
             completed_at=completed_at,
-            attempt=max_attempts,
+            attempt=attempt,
         )
 
     def _should_attempt_recovery(self, tool: ToolDefinition) -> bool:
@@ -936,15 +1028,21 @@ class ExecutionEngine:
     ) -> ToolResult | None:
         """Check if circuit breaker is open."""
         if tool.health.circuit_breaker_open and not self._should_attempt_recovery(tool):
-            return await self._finish(
-                call,
-                ExecutionStatus.CIRCUIT_OPEN,
-                queued_at,
-                trace_id,
-                span_id,
-                error="Circuit breaker is open due to repeated failures",
-            )
+            return await self._circuit_open(call, queued_at, trace_id, span_id)
         return None
+
+    async def _circuit_open(
+        self, call: ToolCall, queued_at: datetime, trace_id: str, span_id: str
+    ) -> ToolResult:
+        """The result for a call refused by an open circuit."""
+        return await self._finish(
+            call,
+            ExecutionStatus.CIRCUIT_OPEN,
+            queued_at,
+            trace_id,
+            span_id,
+            error="Circuit breaker is open due to repeated failures",
+        )
 
     def _missing_capabilities(self, tool: ToolDefinition) -> list[str]:
         """Capabilities ``tool`` declares that the security policy withholds.
@@ -1223,7 +1321,7 @@ class ExecutionEngine:
         """
         if not arguments:
             return arguments
-        schema = tool.parameters_schema or {}
+        schema = expand_local_refs(tool.parameters_schema or {})
 
         _declares_null = schema_declares_null
 
@@ -1342,7 +1440,7 @@ class ExecutionEngine:
         Returns:
             Tuple of (is_valid, error_message)
         """
-        schema = tool.parameters_schema
+        schema = expand_local_refs(tool.parameters_schema)
         properties = schema.get("properties", {})
         required = schema.get("required", [])
 

@@ -1,3 +1,8 @@
+> **Historical.** This audit is of 0.9.0, when the project was called Agent-Gantry. It is kept for
+> its record of past dependency decisions and does not describe the current release. See
+> [SECURITY.md](SECURITY.md) for what dotfetch protects, and [CHANGELOG.md](CHANGELOG.md) for what
+> has changed since.
+
 # Agent-Gantry Modernisation Audit
 
 **Date:** 2026-08-03

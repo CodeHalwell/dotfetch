@@ -59,6 +59,9 @@ def compute_tool_fingerprint(tool: ToolDefinition) -> str:
         "deprecation_message": tool.deprecation_message,
         "superseded_by": tool.superseded_by,
     }
+    if tool.idempotent:
+        # Only when set, so fingerprints from before the field existed hold.
+        payload["idempotent"] = True
     content = json.dumps(payload, sort_keys=True, default=str)
     hash_value = hashlib.sha256(content.encode()).hexdigest()[:FINGERPRINT_LENGTH]
     return f"{FINGERPRINT_VERSION}:{hash_value}"

@@ -781,7 +781,7 @@ def _typeddict_via_typing_extensions(param_type: type) -> Any:
             for key, annotation in param_type.__annotations__.items()
         }
         # Every key now states its own requiredness, so ``total`` is moot.
-        return typing_extensions.TypedDict(param_type.__name__, annotations)
+        return typing_extensions.TypedDict(param_type.__name__, annotations)  # ty: ignore[invalid-argument-type]
     except Exception:  # noqa: BLE001 - best-effort; the caller falls back
         return None
 
@@ -998,10 +998,9 @@ def _type_to_json_schema(param_type: Any, *, in_container: bool = False) -> dict
             # ``Sequence[int]`` as ``{"type": "integer"}``, which the executor
             # then rejected for every valid list payload.
             if isinstance(origin, type) and issubclass(origin, _SEQUENCE_ORIGINS):
+                schema = {"type": "array"}
                 if issubclass(origin, _UNIQUE_ORIGINS):
-                    schema = {"type": "array", "uniqueItems": True}
-                else:
-                    schema = {"type": "array"}
+                    schema["uniqueItems"] = True
                 item_type = _tuple_item_type(origin, args) if origin is tuple else (
                     args[0] if args else None
                 )

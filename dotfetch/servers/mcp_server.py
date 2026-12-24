@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import json
 import logging
 import re
@@ -47,9 +48,11 @@ from mcp.types import Tool
 from dotfetch.schema.mcp import warn_if_mcp_sdk_vulnerable
 from dotfetch.schema.query import ConversationContext, ToolQuery
 from dotfetch.servers.guard import (
+    bearer_token_matches,
     is_loopback_host,
     loopback_host_patterns,
     loopback_origin_patterns,
+    remote_error,
 )
 from dotfetch.utils.render import _is_mcp_result, render_result
 
@@ -402,6 +405,7 @@ def _guard_for_bind(
     host: str,
     allowed_hosts: Sequence[str] | None,
     allowed_origins: Sequence[str] | None,
+    authenticated: bool = False,
 ) -> tuple[Sequence[str] | None, Sequence[str] | None]:
     """Fill in Host/Origin allow-lists for a server bound to ``host``.
 
@@ -420,14 +424,43 @@ def _guard_for_bind(
         return allowed_hosts, allowed_origins
     if is_loopback_host(host):
         return loopback_host_patterns(), loopback_origin_patterns()
-    logger.warning(
-        "MCP server is binding %s with no allowed_hosts/allowed_origins: it has no "
-        "authentication and no Host/Origin validation, so anything that can reach "
-        "the port can run every registered tool. Pass allowed_hosts=[...] and put "
-        "it behind an authenticating proxy.",
-        host,
-    )
+    if not authenticated:
+        logger.warning(
+            "MCP server is binding %s with no auth_token and no allowed_hosts/"
+            "allowed_origins, so anything that can reach the port can run every tool it "
+            "serves. Pass auth_token=... or put it behind an authenticating proxy.",
+            host,
+        )
     return allowed_hosts, allowed_origins
+
+
+class _BearerAuth:
+    """ASGI middleware that refuses HTTP requests without the server's token."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self._app = app
+        self._token = token
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            await self._app(scope, receive, send)
+            return
+        supplied = next(
+            (value for name, value in scope.get("headers", ()) if name == b"authorization"), b""
+        )
+        if scope["type"] == "http" and bearer_token_matches(
+            supplied.decode("latin-1"), self._token
+        ):
+            await self._app(scope, receive, send)
+            return
+        from starlette.responses import JSONResponse
+
+        response = JSONResponse(
+            {"error": "Missing or invalid bearer token"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+        await response(scope, receive, send)
 
 
 class MCPServer:
@@ -438,6 +471,8 @@ class MCPServer:
     - dynamic: Only expose meta-tools (find_relevant_tools, execute_tool)
     - static: Expose all tools directly
     - hybrid: Expose the tools named in ``expose`` directly + meta-tools for the rest
+
+    Every mode can run any registered tool by name unless ``allow`` is given.
     """
 
     def __init__(
@@ -448,6 +483,7 @@ class MCPServer:
         *,
         expose: Iterable[str] | None = None,
         find_limit: int = 5,
+        allow: Iterable[str] | None = None,
     ) -> None:
         """
         Initialize MCP server.
@@ -460,6 +496,10 @@ class MCPServer:
                 directly in ``hybrid`` mode. Ignored in the other modes.
             find_limit: Default number of tools ``find_relevant_tools``
                 returns when the client does not pass ``limit``.
+            allow: The only tools clients may find or run, as ``name``,
+                ``namespace.name`` or a pattern such as ``weather.*``. A bare
+                name means the ``default`` namespace. ``None`` allows every
+                registered tool; ``expose`` only chooses what is *listed*.
         """
         if mode not in ("dynamic", "static", "hybrid"):
             raise ValueError(f"Unsupported MCP server mode: {mode!r} (dynamic, static or hybrid)")
@@ -467,6 +507,7 @@ class MCPServer:
         self.mode = mode
         self.name = name
         self._expose = [str(item) for item in (expose or [])]
+        self._allow = None if allow is None else [str(item) for item in allow]
         self._find_limit = max(_FIND_LIMIT_MIN, min(int(find_limit), _FIND_LIMIT_MAX))
         # Wire name -> definition for tools listed directly, rebuilt on every
         # list_tools so a tool added after startup is served too.
@@ -494,7 +535,9 @@ class MCPServer:
         """List available tools based on mode (shared across mcp versions)."""
         if self.mode == "static":
             # Static mode: expose all tools directly
-            return self._direct_tools(await self.fetcher.list_tools())
+            return self._direct_tools(
+                [tool for tool in await self.fetcher.list_tools() if self._allowed(tool)]
+            )
         tools = self._get_meta_tools()
         if self.mode == "hybrid":
             # The meta-tools are already on the wire and ``_call_tool``
@@ -508,11 +551,21 @@ class MCPServer:
             )
         return tools
 
+    def _allowed(self, tool: ToolDefinition) -> bool:
+        """Whether clients of this server may see and run ``tool``."""
+        if self._allow is None:
+            return True
+        qualified = f"{tool.namespace}.{tool.name}"
+        return any(
+            fnmatch.fnmatchcase(qualified, pattern if "." in pattern else f"default.{pattern}")
+            for pattern in self._allow
+        )
+
     async def _pinned_tools(self) -> list[ToolDefinition]:
         """Resolve the ``expose`` names against the registry (hybrid mode)."""
         if not self._expose:
             return []
-        all_tools = await self.fetcher.list_tools()
+        all_tools = [tool for tool in await self.fetcher.list_tools() if self._allowed(tool)]
         by_bare: dict[str, list[ToolDefinition]] = {}
         by_qualified: dict[str, ToolDefinition] = {}
         for tool in all_tools:
@@ -777,14 +830,19 @@ class MCPServer:
         # below it, and an MCP client cannot tell "no match" from "filtered".
         context = ConversationContext(query=query)
         tool_query = ToolQuery(context=context, limit=limit, score_threshold=0.0)
+        if self._allow is not None:
+            allowed = [tool for tool in await self.fetcher.list_tools() if self._allowed(tool)]
+            tool_query.namespaces = sorted({tool.namespace for tool in allowed})
+            tool_query.tool_names = frozenset(f"{tool.namespace}.{tool.name}" for tool in allowed)
         result = await self.fetcher.retrieve(tool_query)
+        found = [scored for scored in result.tools if self._allowed(scored.tool)]
 
-        if not result.tools:
+        if not found:
             return [_text_block(f"No tools matched {query!r}. Try rephrasing the task.")]
 
         # Format results for MCP
         tools_info = []
-        for scored_tool in result.tools:
+        for scored_tool in found:
             tool = scored_tool.tool
             lines = [
                 f"Tool: {self._reported_name(tool)}",
@@ -832,6 +890,13 @@ class MCPServer:
         from dotfetch.schema.execution import ToolCall
 
         call = ToolCall(tool_name=tool_name, namespace=namespace, arguments=tool_arguments)
+        if self._allow is not None:
+            # Judged on the tool the call resolves to, and pinned to it.
+            await self.fetcher.ensure_synced()
+            tool = self.fetcher._executor._resolve_tool(call)
+            if tool is None or not self._allowed(tool):
+                raise RuntimeError(f"Error: Tool '{tool_name}' not found")
+            call = call.model_copy(update={"tool_name": tool.name, "namespace": tool.namespace})
         result = await self.fetcher.execute(call)
 
         # Format result for MCP
@@ -842,7 +907,7 @@ class MCPServer:
         # handler sets is_error explicitly. Returning error text here would
         # make clients record the failed execution as a success.
         raise RuntimeError(
-            f"Error: {result.error or 'Unknown error'} "
+            f"Error: {remote_error(result) or 'Unknown error'} "
             f"(tool '{tool_name}', status {result.status.value})"
         )
 
@@ -867,6 +932,7 @@ class MCPServer:
         stateless: bool = False,
         allowed_hosts: Sequence[str] | None = None,
         allowed_origins: Sequence[str] | None = None,
+        auth_token: str | None = None,
     ) -> Any:
         """Build a Starlette app serving this server over Streamable HTTP.
 
@@ -904,10 +970,12 @@ class MCPServer:
                 ``allowed_origins``) enables the SDK's DNS-rebinding
                 protection.
             allowed_origins: ``Origin`` header values to accept.
+            auth_token: When set, every request must carry
+                ``Authorization: Bearer <auth_token>``.
 
         Unlike :meth:`run_http`, nothing is defaulted here: a mounted app
         does not know what it is bound to. Pass ``allowed_hosts`` yourself,
-        and put authentication in the host application -- this app has none.
+        and either ``auth_token`` or authentication in the host application.
         """
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
         from starlette.applications import Starlette
@@ -946,6 +1014,8 @@ class MCPServer:
         # first request would otherwise live until the process ends. Call
         # ``await app.state.mcp_session.stop()`` from the host's own shutdown.
         app.state.mcp_session = handler
+        if auth_token:
+            app.add_middleware(_BearerAuth, token=auth_token)
         return app
 
     def sse_app(
@@ -955,11 +1025,13 @@ class MCPServer:
         *,
         allowed_hosts: Sequence[str] | None = None,
         allowed_origins: Sequence[str] | None = None,
+        auth_token: str | None = None,
     ) -> Any:
         """Build a Starlette app serving this server over the legacy SSE transport.
 
         Prefer :meth:`streamable_http_app`; this exists for clients that have
-        not moved off the 2024-11-05 SSE transport.
+        not moved off the 2024-11-05 SSE transport. ``auth_token`` works the
+        same way there and here.
         """
         from mcp.server.sse import SseServerTransport
         from starlette.applications import Starlette
@@ -976,12 +1048,15 @@ class MCPServer:
                     streams[0], streams[1], self.server.create_initialization_options()
                 )
 
-        return Starlette(
+        app = Starlette(
             routes=[
                 Route("/" + sse_path.strip("/"), endpoint=_ASGIProxy(handle_sse), methods=["GET"]),
                 Mount(messages_path.rstrip("/"), app=sse.handle_post_message),
             ]
         )
+        if auth_token:
+            app.add_middleware(_BearerAuth, token=auth_token)
+        return app
 
     async def run_http(
         self,
@@ -993,6 +1068,7 @@ class MCPServer:
         stateless: bool = False,
         allowed_hosts: Sequence[str] | None = None,
         allowed_origins: Sequence[str] | None = None,
+        auth_token: str | None = None,
         log_level: str = "info",
     ) -> None:
         """Serve over Streamable HTTP with uvicorn until cancelled.
@@ -1002,21 +1078,24 @@ class MCPServer:
                 deliberately, and pair it with ``allowed_hosts``.
             port: TCP port.
             path: Endpoint path (clients connect to ``http://host:port/path``).
-            json_response, stateless, allowed_hosts, allowed_origins: see
-                :meth:`streamable_http_app`.
+            json_response, stateless, allowed_hosts, allowed_origins,
+            auth_token: see :meth:`streamable_http_app`.
             log_level: uvicorn log level.
 
         On a loopback ``host`` with neither list given, Host and Origin are
         restricted to the loopback names (DNS-rebinding protection). Any
         other bind needs ``allowed_hosts`` from the caller.
         """
-        allowed_hosts, allowed_origins = _guard_for_bind(host, allowed_hosts, allowed_origins)
+        allowed_hosts, allowed_origins = _guard_for_bind(
+            host, allowed_hosts, allowed_origins, authenticated=bool(auth_token)
+        )
         app = self.streamable_http_app(
             path,
             json_response=json_response,
             stateless=stateless,
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
+            auth_token=auth_token,
         )
         await self._serve_asgi(app, host, port, log_level)
 
@@ -1029,6 +1108,7 @@ class MCPServer:
         messages_path: str = "/messages/",
         allowed_hosts: Sequence[str] | None = None,
         allowed_origins: Sequence[str] | None = None,
+        auth_token: str | None = None,
         log_level: str = "info",
     ) -> None:
         """
@@ -1039,18 +1119,22 @@ class MCPServer:
             port: Port to listen on
             sse_path: Path clients open the event stream on
             messages_path: Path clients POST messages to
-            allowed_hosts, allowed_origins: see :meth:`streamable_http_app`
+            allowed_hosts, allowed_origins, auth_token: see
+                :meth:`streamable_http_app`
             log_level: uvicorn log level
 
         The loopback default for ``allowed_hosts`` / ``allowed_origins``
         described on :meth:`run_http` applies here too.
         """
-        allowed_hosts, allowed_origins = _guard_for_bind(host, allowed_hosts, allowed_origins)
+        allowed_hosts, allowed_origins = _guard_for_bind(
+            host, allowed_hosts, allowed_origins, authenticated=bool(auth_token)
+        )
         app = self.sse_app(
             sse_path,
             messages_path,
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
+            auth_token=auth_token,
         )
         await self._serve_asgi(app, host, port, log_level)
 
@@ -1090,6 +1174,7 @@ def create_mcp_server(
     *,
     expose: Iterable[str] | None = None,
     find_limit: int = 5,
+    allow: Iterable[str] | None = None,
 ) -> MCPServer:
     """
     Create an MCP server for dotfetch.
@@ -1100,8 +1185,10 @@ def create_mcp_server(
         name: Server name for identification
         expose: Tools listed directly in hybrid mode (``name`` or ``namespace.name``)
         find_limit: Default result count for ``find_relevant_tools``
+        allow: The only tools clients may find or run (``name``,
+            ``namespace.name`` or a pattern); ``None`` allows all of them
 
     Returns:
         MCPServer instance
     """
-    return MCPServer(fetcher, mode, name, expose=expose, find_limit=find_limit)
+    return MCPServer(fetcher, mode, name, expose=expose, find_limit=find_limit, allow=allow)

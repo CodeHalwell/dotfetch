@@ -67,6 +67,7 @@ def build_vector_store(config: VectorStoreConfig) -> VectorStoreAdapter:
                 url=config.url,
                 collection_name=config.collection_name,
                 persist_directory=config.db_path,
+                api_key=config.api_key,
             ),
         )
     if config.type == "pgvector":

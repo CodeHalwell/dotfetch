@@ -60,7 +60,7 @@ class ToolCall(BaseModel):
         default=0,
         ge=0,
         le=5,
-        description="Per-call retry override; zero disables retries. When omitted, use the executor's configured retries.",
+        description="Per-call retry override; zero disables retries. When omitted, use the executor's configured retries. A call that timed out is retried only if its tool is idempotent, whatever this says.",
     )
     require_confirmation: bool | None = None
 
@@ -189,8 +189,8 @@ class ToolInvocationContext:
 
     Propagation follows :mod:`contextvars`: it reaches async handlers and
     sync handlers (dispatched with :func:`asyncio.to_thread`, which copies
-    the context), but not out-of-process executors such as the sandbox or
-    remote MCP/A2A/HTTP executors.
+    the context), but not tools that run elsewhere
+    (MCP, A2A or HTTP).
     """
 
     #: Canonical framework name, e.g. ``"pydantic_ai"``.

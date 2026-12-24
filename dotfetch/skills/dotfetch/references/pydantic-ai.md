@@ -77,7 +77,7 @@ async def get_balance(account: str) -> str:
     return await ctx.deps.bank.balance(account)
 ```
 
-`dotfetch.current_tool_invocation()` is the framework-neutral form (`.deps`, `.run_id`, `.tool_call_id`, `.native_context`). Not available to out-of-process executors (sandbox, MCP, A2A, HTTP). When Pydantic AI is instrumented (Logfire / OpenTelemetry), the tool span's ids become the `ToolCall`'s `trace_id`/`parent_span_id`, so `on_tool_call` events join the agent's trace.
+`dotfetch.current_tool_invocation()` is the framework-neutral form (`.deps`, `.run_id`, `.tool_call_id`, `.native_context`). Not available to tools that run elsewhere (MCP, A2A, HTTP). When Pydantic AI is instrumented (Logfire / OpenTelemetry), the tool span's ids become the `ToolCall`'s `trace_id`/`parent_span_id`, so `on_tool_call` events join the agent's trace.
 
 ## Debugging
 

@@ -29,6 +29,7 @@ from dotfetch.integrations.frameworks.base import (
     _run_coroutine_sync,
     _with_native_names,
     check_query_bounds,
+    convert_selection,
 )
 from dotfetch.integrations.frameworks.errors import MissingRequiredToolError
 from dotfetch.integrations.frameworks.haystack import _INSTALL_HINT
@@ -190,7 +191,9 @@ class DotFetchHaystackSelector:
 
     def _publish(self, run: _Run, specs: list[ToolSpec]) -> None:
         run.specs = list(specs)
-        run.tools = [self._adapter._convert(spec) for spec in specs]
+        run.tools = convert_selection(
+            specs, self._adapter._convert, required=self._selection.get("required")
+        )
 
     # -- haystack objects ----------------------------------------------------
 

@@ -69,7 +69,7 @@ agent = Agent(
   <ul>
     <li>Add <code>DeferredToolRequests</code> to <code>output_type</code> on any agent that can reach a confirmation-gated tool.</li>
     <li>Use search mode for large catalogues or prompt-cache-sensitive agents; per-turn mode for small, fast-moving tool sets.</li>
-    <li>Read <code>deps</code> through <code>current_run_context()</code>. It is not available to out-of-process executors (sandbox, MCP, A2A, HTTP).</li>
+    <li>Read <code>deps</code> through <code>current_run_context()</code>. It is not available to tools that run elsewhere (MCP, A2A, HTTP).</li>
     <li>Keep <code>error_mode="model"</code> unless your application handles <code>ToolExecutionError</code> itself. To keep internals (paths, hostnames, connection strings) out of what the model sees, pass <code>PydanticAIAdapter(fetcher, error_formatter=redact)</code>; a formatter that raises is replaced by a generic message.</li>
   </ul>
 </DocsLayout>

@@ -273,6 +273,28 @@ def _pending_sibling_calls(
     return None
 
 
+def _shares_its_id(configurable: Mapping[str, Any], call_id: str) -> bool:
+    """Whether another tool call of the same AI message carries ``call_id`` too.
+
+    Decisions are matched to calls by id. Some local and OpenAI-compatible
+    servers repeat one, and then a single approval is taken for every call
+    that shares it.
+    """
+    read = configurable.get("__pregel_read")
+    if read is None:
+        return False
+    try:
+        messages = list(read("messages") or ())
+    except Exception:
+        return False
+    for message in reversed(messages):
+        calls = getattr(message, "tool_calls", None) or ()
+        count = sum(isinstance(c, Mapping) and c.get("id") == call_id for c in calls)
+        if count:
+            return count > 1
+    return False
+
+
 def _other_pending_calls(configurable: Mapping[str, Any], call_id: str) -> list[str] | None:
     """Names of the other unanswered tool calls issued alongside ``call_id``."""
     pending = _pending_sibling_calls(configurable, call_id)
@@ -563,6 +585,19 @@ def _ask_approval(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool | _Wait 
         )
         return None
     call_id = _CALL_ID.get()
+    triggers = (config.get("metadata") or {}).get("langgraph_triggers") or ()
+    if (
+        call_id is not None
+        and "__pregel_push" not in triggers  # a task of its own: nothing is shared
+        and _shares_its_id(configurable, call_id)
+    ):
+        logger.warning(
+            "Tool %r needs approval, but several tool calls in this message have the id %r, "
+            "so an approval could not be matched to one of them; the call was not run.",
+            spec.native_name,
+            call_id,
+        )
+        return None
     request = {
         "type": "fetcher_approval",
         "tool": spec.native_name,

@@ -22,12 +22,17 @@ from dotfetch.adapters.embedders.base import embed_query
 from dotfetch.core.chunks import CHUNK_SCORE_WEIGHT, chunk_parent
 from dotfetch.schema.a2a import a2a_agent_tag
 from dotfetch.schema.mcp import mcp_server_tag
-from dotfetch.schema.tool import ToolDefinition, chunk_namespace, is_reserved_namespace
+from dotfetch.schema.tool import (
+    ToolCapability,
+    ToolDefinition,
+    chunk_namespace,
+    is_reserved_namespace,
+)
 
 _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     from dotfetch.adapters.embedders.base import EmbeddingAdapter
     from dotfetch.adapters.llm_client import LLMClient
@@ -293,14 +298,14 @@ class RoutingSignals:
 MIN_CANDIDATE_POOL = 32
 
 #: How many times :meth:`SemanticRouter.route` may search again for a wider
-#: pool when rows that are not tools of their own (server and agent entries,
-#: pieces of long descriptions) crowded tools out of the first one. It stops
-#: sooner, as soon as the pool is full or the store has no more rows.
+#: pool when other rows crowded tools out of the first one: rows that are not
+#: tools of their own (server and agent entries, pieces of long descriptions),
+#: and tools outside the ``tool_names`` a query is limited to. It stops sooner,
+#: as soon as the pool is full or the store has no more rows.
 _MAX_POOL_WIDENINGS = 6
 
-#: The widest that search may get. Every row short of it that is not a tool is
-#: an MCP server's or A2A agent's entry or a piece of a long description, so
-#: reaching it takes thousands of those ranked ahead of the tools asked for.
+#: The widest that search may get. Reaching it takes thousands of such rows
+#: ranked ahead of the tools asked for.
 _MAX_POOL_ROWS = 4096
 
 
@@ -318,12 +323,12 @@ def _with_passage(tool: ToolDefinition, passages: dict[tuple[str, str], str]) ->
     return tool.model_copy(update={"description": f"{passage} {tool.description}"[:2000]})
 
 
-def _distinct_tools(candidates: Sequence[Any]) -> int:
+def _distinct_tools(candidates: Sequence[Any], only: frozenset[str] | None = None) -> int:
     """How many tools a page of search results amounts to.
 
     A piece of a long description counts as the tool it was cut from, once
     however many of its pieces are there; an MCP server's or A2A agent's entry
-    counts as none.
+    counts as none. With ``only``, neither does a tool it does not name.
     """
     tools: set[tuple[str, str]] = set()
     for candidate in candidates:
@@ -333,6 +338,8 @@ def _distinct_tools(candidates: Sequence[Any]) -> int:
             tools.add(parent)
         elif not is_reserved_namespace(entry.namespace):
             tools.add((entry.namespace, entry.name))
+    if only is not None:
+        return sum(f"{namespace}.{name}" in only for namespace, name in tools)
     return len(tools)
 
 
@@ -461,6 +468,7 @@ class SemanticRouter:
         weights: RoutingWeights | None = None,
         llm_client: LLMClient | None = None,
         use_llm_for_intent: bool = False,
+        registered: Callable[[str, str], ToolDefinition | None] | None = None,
     ) -> None:
         """
         Initialize the semantic router.
@@ -472,7 +480,12 @@ class SemanticRouter:
             weights: Routing signal weights
             llm_client: Optional LLM client for intent classification
             use_llm_for_intent: Whether to use LLM for intent classification
+            registered: Looks up a locally registered tool by name and
+                namespace. A tool the store returns is replaced by it, so what
+                is filtered on and offered is what would run, whatever a
+                shared or outdated store says about it.
         """
+        self._registered = registered
         self._vector_store = vector_store
         self._embedder = embedder
         self._reranker = reranker
@@ -494,7 +507,8 @@ class SemanticRouter:
             Routing result with scores and timings
         """
         scoped = query.mcp_servers is not None or query.a2a_agents is not None
-        if scoped and not query.mcp_servers and not query.a2a_agents:
+        nothing_named = query.tool_names is not None and not query.tool_names
+        if nothing_named or (scoped and not query.mcp_servers and not query.a2a_agents):
             # A scope that names nothing matches nothing. Stores read an empty
             # tag filter as no filter at all, so the search would have run in
             # full only for every candidate to be rejected afterwards.
@@ -553,6 +567,8 @@ class SemanticRouter:
             # Wide enough for re-scoring to change the answer; see
             # MIN_CANDIDATE_POOL for why ``limit * 4`` alone was not.
             pool = requested = max(query.limit * 4, MIN_CANDIDATE_POOL)
+            if query.tool_names is not None:
+                pool = min(pool, len(query.tool_names))
             for _ in range(_MAX_POOL_WIDENINGS + 1):
                 candidates = await self._vector_store.search(
                     query_vector=query_embedding,
@@ -566,7 +582,7 @@ class SemanticRouter:
                 # never be returned, and a long description is indexed in
                 # pieces, several of which may be one tool's. What the pool
                 # needs is that many tools, so count those.
-                found = _distinct_tools(candidates)
+                found = _distinct_tools(candidates, query.tool_names)
                 if (
                     found >= pool
                     or len(candidates) < requested  # the store has no more to give
@@ -582,6 +598,11 @@ class SemanticRouter:
                 requested = min(wanted, requested * 8, _MAX_POOL_ROWS)
             passages: dict[tuple[str, str], str] = {}
             candidates = await self._fold_chunks(candidates, query, passages)
+            if self._registered is not None:
+                candidates = [
+                    (self._registered(row[0].name, row[0].namespace) or row[0], *row[1:])
+                    for row in candidates
+                ]
             vector_search_time_ms = (perf_counter() - search_start) * 1000
         except BaseException:
             # Cancel AND await the intent task so it never outlives route()
@@ -774,8 +795,8 @@ class SemanticRouter:
         self,
         tool: ToolDefinition,
         query: ToolQuery,
-        req_caps: set[str] | None = None,
-        exc_caps: set[str] | None = None,
+        req_caps: set[ToolCapability] | None = None,
+        exc_caps: set[ToolCapability] | None = None,
     ) -> bool:
         """Filter candidates based on query constraints."""
         # Index bookkeeping, not a tool: the pseudo-entry an MCP server is
@@ -787,6 +808,11 @@ class SemanticRouter:
             return False
         if query.namespaces and tool.namespace not in query.namespaces:
             return False
+        if (
+            query.tool_names is not None
+            and f"{tool.namespace}.{tool.name}" not in query.tool_names
+        ):
+            return False
 
         # Permission context: a tool needing a capability the caller does not
         # hold is not offered. The field defaults to every capability, so this
@@ -795,6 +821,8 @@ class SemanticRouter:
         if tool.capabilities and not set(tool.capabilities).issubset(
             query.context.user_capabilities
         ):
+            return False
+        if query.exclude_undeclared_capabilities and not tool.capabilities:
             return False
 
         if req_caps or exc_caps:

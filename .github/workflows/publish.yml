@@ -178,38 +178,21 @@ jobs:
           packages-dir: dist/
           skip-existing: true
 
-  publish-pypi:
-    name: Publish to PyPI
+  # Three jobs, so that the one holding the PyPI credential (OIDC) cannot write
+  # to the repository, and the ones that can write hold no credential.
+  tag-release:
+    name: Tag the release
     needs: [build, test-install]
     if: >-
       (github.event_name == 'release' && github.event.action == 'published') ||
       (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/dotfetch
     permissions:
-      id-token: write   # PyPI trusted publishing (OIDC)
-      contents: write   # create + push the v<version> tag and GitHub Release
+      contents: write   # create + push the v<version> tag
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: dist
-          path: dist/
-
-      - name: Download release notes and checksums
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-metadata
-          path: release-metadata/
-
-      - name: Verify distribution checksums
-        run: sha256sum --check release-metadata/SHA256SUMS
 
       # Record the validated source before uploading to PyPI, so a tag-write
       # failure cannot leave a published package without a matching source tag.
@@ -231,11 +214,79 @@ jobs:
             git push origin "refs/tags/v$VERSION"
           fi
 
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [build, tag-release]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/dotfetch
+    permissions:
+      id-token: write   # PyPI trusted publishing (OIDC)
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Download release notes and checksums
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-metadata
+          path: release-metadata/
+
+      - name: Verify distribution checksums
+        run: sha256sum --check release-metadata/SHA256SUMS
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/
+          # Lets a retry finish a partial upload. The next job checks that what
+          # PyPI serves is what this run built, so a skip cannot hide a mismatch.
           skip-existing: true
+
+  github-release:
+    name: Create the GitHub Release
+    needs: [build, publish-pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the GitHub Release and upload assets
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Download release notes and checksums
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-metadata
+          path: release-metadata/
+
+      - name: Check PyPI serves the files built here
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          sha256sum --check release-metadata/SHA256SUMS
+          # sha256sum writes "<digest>  dist/<file>".
+          sed 's|  dist/|  |' release-metadata/SHA256SUMS | sort > expected.txt
+          for attempt in 1 2 3 4 5 6; do
+            # The JSON API can lag a few seconds behind the upload.
+            if curl --fail --silent --show-error "https://pypi.org/pypi/dotfetch/$VERSION/json" \
+              | jq -r '.urls[] | "\(.digests.sha256)  \(.filename)"' | sort > published.txt \
+              && diff expected.txt published.txt; then
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::PyPI does not serve exactly the files this run built for $VERSION."
+          exit 1
 
       # A release-triggered run already has a GitHub Release; a manual run
       # creates it after publication. Both paths repair assets on retry.

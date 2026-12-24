@@ -32,6 +32,7 @@ from dotfetch.skills.loader import (
     SkillParseError,
     load_skill,
     load_skills_from_directory,
+    parse_skill_markdown,
     skill_from_markdown,
 )
 
@@ -68,20 +69,37 @@ def skill_path() -> Path:
     return path
 
 
+def _is_installed_skill(directory: Path) -> bool:
+    """Whether ``directory`` holds this skill (any version), not something else.
+
+    Judged by what ships with it: with target ``.`` inside a checkout of
+    dotfetch, ``./dotfetch`` is the source package.
+    """
+    try:
+        frontmatter, _ = parse_skill_markdown(
+            (directory / "SKILL.md").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return False
+    return frontmatter.get("name") == _SKILL_DIR_NAME
+
+
 def install_to(target: str | Path, *, overwrite: bool = False) -> Path:
     """Copy the bundled skill into ``target/dotfetch/``.
 
     Args:
         target: Destination directory. Created if missing.
-        overwrite: When True, replace an existing ``dotfetch``
-            directory inside ``target``. Defaults to False.
+        overwrite: When True, replace an existing install of the skill inside
+            ``target``. A ``dotfetch`` directory without the skill's own
+            ``SKILL.md`` is something else and is left alone. Defaults to
+            False.
 
     Returns:
         Absolute path to the freshly installed skill directory.
 
     Raises:
         FileExistsError: When the destination already exists and
-            ``overwrite=False``.
+            ``overwrite=False``, or is not an install of this skill.
         FileNotFoundError: When the bundled skill is missing (see
             :func:`skill_path`).
     """
@@ -93,6 +111,11 @@ def install_to(target: str | Path, *, overwrite: bool = False) -> Path:
         if not overwrite:
             raise FileExistsError(
                 f"{dst!s} already exists; pass overwrite=True to replace it."
+            )
+        if dst.is_symlink() or not _is_installed_skill(dst):
+            raise FileExistsError(
+                f"{dst!s} is not an install of the dotfetch skill; move it or choose "
+                "another target."
             )
         shutil.rmtree(dst)
     shutil.copytree(src, dst)

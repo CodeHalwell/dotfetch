@@ -6,8 +6,10 @@ dependencies being installed.
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 from collections.abc import Sequence
+from typing import Any
 
 _LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
 
@@ -33,6 +35,31 @@ def loopback_host_patterns() -> list[str]:
 def loopback_origin_patterns() -> list[str]:
     """``Origin`` header patterns for pages served from this machine."""
     return [f"http://{name}:*" for name in _LOOPBACK_NAMES]
+
+
+def bearer_token_matches(header: str | None, expected: str) -> bool:
+    """Whether an ``Authorization`` header carries ``expected`` as its bearer token."""
+    scheme, _, supplied = (header or "").partition(" ")
+    # Constant-time, so the token cannot be recovered a byte at a time from
+    # how long a refusal takes.
+    return scheme.lower() == "bearer" and hmac.compare_digest(
+        supplied.strip().encode("utf-8"), expected.encode("utf-8")
+    )
+
+
+def remote_error(result: Any) -> str | None:
+    """A failed ``ToolResult``'s error, worded for a caller on another machine.
+
+    A call held for approval explains, for the code that made it, which field
+    to set to go ahead. A remote client has no such field.
+    """
+    if getattr(result.status, "value", result.status) == "pending_confirmation":
+        return (
+            f"Tool '{result.tool_name}' needs the approval of whoever runs this server; "
+            "it was not run."
+        )
+    error = result.error
+    return None if error is None else str(error)
 
 
 def host_allowed(value: str | None, allowed: Sequence[str]) -> bool:

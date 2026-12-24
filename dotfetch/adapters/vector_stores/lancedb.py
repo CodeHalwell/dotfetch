@@ -298,6 +298,10 @@ class LanceDBVectorStore(LanceDBToolsMixin, LanceDBMetadataMixin):
                     f"Embedding {i} has dimension {len(emb)}, expected {self._dimension}"
                 )
 
+        for item in items:
+            _validate_identifier(item.name, "name")
+            _validate_identifier(item.namespace, "namespace")
+
         await self._ensure_initialized()
         table, _, _ = self._collection(skills)
 

@@ -10,12 +10,15 @@ import CodeBlock from '../../components/CodeBlock.astro';
     <li>Give tools narrow names, clear docstrings, and explicit typed arguments.</li>
     <li>Tag tools by domain and capability so retrieval and policy decisions are explainable.</li>
     <li>Use security policies for sensitive operations, rate limits for load control, and circuit breakers for unstable dependencies.</li>
+    <li>With <code>SecurityPolicy(allowed_capabilities=[...])</code>, set <code>deny_undeclared_capabilities=True</code> to refuse tools that declare none.</li>
+    <li>dotfetch has no sandbox: handlers run in your process. Isolate the process, or run the tool behind an MCP or HTTP server.</li>
+    <li>When serving over HTTP, pass <code>auth_token</code>, and <code>allow=[...]</code> to limit which tools clients can run.</li>
     <li>Log tool-call events and attach tracing through console, OpenTelemetry, or Prometheus adapters.</li>
   </ul>
   <h2>Debug retrieval</h2>
   <CodeBlock lang="python" code={`result = await fetcher.retrieve(query)
 for candidate in result.tools:
-    print(candidate.tool.name, candidate.score, candidate.reason)`} />
+    print(candidate.tool.name, candidate.final_score)`} />
   <h2>Release checklist</h2>
   <ul>
     <li>Run unit tests and framework adapter tests relevant to your extras.</li>

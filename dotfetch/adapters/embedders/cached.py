@@ -62,6 +62,18 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _restrict_to_owner(path: Path) -> None:
+    """Drop group and other access from a cache file this user owns."""
+    if not hasattr(os, "getuid"):  # Windows: the mode bits say nothing there
+        return
+    try:
+        status = path.stat()
+        if status.st_uid == os.getuid() and status.st_mode & 0o077:
+            path.chmod(0o600)
+    except OSError:  # pragma: no cover - sqlite3.connect reports what matters
+        pass
+
+
 class CachedEmbedder:
     """Wrap any :class:`EmbeddingAdapter` with a persistent on-disk cache.
 
@@ -75,8 +87,8 @@ class CachedEmbedder:
             ceiling the file grows for as long as the process is used. The
             oldest are dropped past the limit. ``0`` keeps none on disk.
 
-    The cache file is created readable by its owner only, in a directory
-    created the same way: vectors can be inverted to something close to the
+    The cache file is readable by its owner only (one made by an older version
+    is tightened when opened), in a directory created the same way: vectors can be inverted to something close to the
     text they came from, and queries are user input.
     """
 
@@ -102,6 +114,8 @@ class CachedEmbedder:
                 os.close(os.open(self._cache_path, os.O_CREAT | os.O_WRONLY, 0o600))
             except OSError:  # pragma: no cover - sqlite3.connect reports it
                 pass
+        else:
+            _restrict_to_owner(self._cache_path)
         # A connection-per-instance is fine — SQLite handles per-connection
         # serialisation internally. We disable the same-thread check because
         # this is read from anyio-driven async code that may bounce calls

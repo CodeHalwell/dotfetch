@@ -186,8 +186,7 @@ def fetcher_search_strategy(
                     # Keep the queries that did succeed; only if every one fails
                     # do dotfetch's tools fall back to keyword matching (below).
                     logger.warning(
-                        "dotfetch tool search: semantic retrieval failed for %r; skipping it.",
-                        query,
+                        "dotfetch tool search: semantic retrieval failed for a query; skipping it.",
                         exc_info=True,
                     )
                     failed = True

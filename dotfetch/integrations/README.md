@@ -297,6 +297,12 @@ agent = await bridge.build_agent(
 response = await agent.run("What's the weather in London?")
 ```
 
+The middleware's policy is checked in addition to the fetcher's own, and only on calls that go
+through Agent Framework. Put patterns that must always hold on
+`DotFetch(security_policy=SecurityPolicy(...))`, which applies to every route to a tool. Calling
+`FunctionTool.invoke()` yourself counts as approval of a gated tool: Agent Framework gives the
+tool no way to tell that call from one it approved.
+
 > **`require_confirmation=False` is an approval, not a hint.**
 > Setting it on a `ToolCall` is the caller's assertion that *a human has
 > approved this specific call*. It clears both confirmation gates — the tool's

@@ -50,6 +50,7 @@ from dotfetch.integrations.frameworks.base import (
     ToolExecutionError,
     ToolSpec,
     _run_coroutine_sync,
+    convert_selection,
 )
 from dotfetch.integrations.frameworks.native import (
     ErrorFormatter,
@@ -443,7 +444,9 @@ class HaystackAdapter(BaseFrameworkAdapter):
             tools_already_used=tools_already_used,
             **self._selection_kwargs(limit, score_threshold, namespaces, required, always_include),
         )
-        return [self._convert(spec, error_mode) for spec in specs]
+        return convert_selection(
+            specs, lambda spec: self._convert(spec, error_mode), required=required
+        )
 
     async def live_tools(
         self, query: str, *, limit: int | None = None, **select_kwargs: Any

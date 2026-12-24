@@ -13,7 +13,14 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dotfetch.schema.base import HealthMetrics, reject_newlines
+from dotfetch.schema.base import (
+    CHUNK_NAMESPACE,
+    NAMESPACE_PATTERN,
+    HealthMetrics,
+    check_namespace_length,
+    clean_json,
+    reject_newlines,
+)
 
 
 class SchemaDialect(str, Enum):
@@ -102,10 +109,6 @@ _GENERIC_PARAMETER_NAMES = frozenset(
 #: index, so that one vector store can route to servers as well as to tools.
 MCP_SERVER_NAMESPACE = "__mcp_servers__"
 
-#: Prefix of the namespaces the pieces of long text are indexed in, beside the
-#: entry they were cut from. See :mod:`dotfetch.core.chunks`.
-CHUNK_NAMESPACE = "__chunks__"
-
 
 def chunk_namespace(parent_namespace: str) -> str:
     """The namespace holding the chunks of entries in ``parent_namespace``.
@@ -131,11 +134,15 @@ def is_reserved_namespace(namespace: str) -> bool:
     """Whether ``namespace`` holds index bookkeeping, not tools or skills."""
     return namespace in RESERVED_NAMESPACES or namespace.startswith(CHUNK_NAMESPACE)
 
-#: C0 controls other than tab/newline/carriage return, DEL, and the C1 block.
+#: C0 controls other than tab/newline/carriage return, DEL, the C1 block, and
+#: lone surrogates.
 _CONTROL_CHARACTERS = {
     code: None
-    for code in (*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), *range(0x7F, 0xA0))
-}
+    for code in (
+        *range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), *range(0x7F, 0xA0),
+        *range(0xD800, 0xE000),
+    )
+}  # fmt: skip
 
 
 class ToolDefinition(BaseModel):
@@ -152,7 +159,7 @@ class ToolDefinition(BaseModel):
     # Identity
     name: str = Field(..., min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9_]*$")
     version: str = Field(default="1.0.0", pattern=r"^\d+\.\d+\.\d+$")
-    namespace: str = Field(default="default")
+    namespace: str = Field(default="default", min_length=1, pattern=NAMESPACE_PATTERN)
 
     # Discovery
     description: str = Field(..., min_length=10, max_length=2000)
@@ -173,6 +180,14 @@ class ToolDefinition(BaseModel):
     # Capabilities & permissions
     capabilities: list[ToolCapability] = Field(default_factory=list)
     requires_confirmation: bool = Field(default=False)
+    idempotent: bool = Field(
+        default=False,
+        description=(
+            "Whether repeating a call is harmless. A call that timed out is only "
+            "retried when this is true, because the first attempt may have taken "
+            "effect or, for a sync handler, may still be running."
+        ),
+    )
 
     # Cost model
     cost: ToolCost = Field(default_factory=ToolCost)
@@ -205,9 +220,21 @@ class ToolDefinition(BaseModel):
             return value.translate(_CONTROL_CHARACTERS)
         return value
 
+    _clean_nested_text = field_validator(
+        "tags",
+        "examples",
+        "parameters_schema",
+        "returns_schema",
+        "metadata",
+        "source_uri",
+        "deprecation_message",
+        mode="before",
+    )(clean_json)
+
     _reject_newline_identifiers = field_validator("name", "version", "namespace")(
         reject_newlines
     )
+    _check_namespace_length = field_validator("namespace")(check_namespace_length)
 
     @field_validator("name")
     @classmethod

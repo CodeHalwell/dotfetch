@@ -50,6 +50,7 @@ from dotfetch.integrations.frameworks.base import (
     ToolExecutionError,
     ToolSpec,
     _coerce_arguments,
+    convert_selection,
 )
 from dotfetch.integrations.frameworks.native import (
     MODEL_CORRECTABLE_ERRORS as _MODEL_CORRECTABLE_ERRORS,
@@ -331,9 +332,11 @@ class PydanticAIAdapter(BaseFrameworkAdapter):
             tools_already_used=tools_already_used,
             **self._selection_kwargs(limit, score_threshold, namespaces, required, always_include),
         )
-        return [
-            self.convert(s, error_mode=mode, error_formatter=self._error_formatter) for s in specs
-        ]
+        return convert_selection(
+            specs,
+            lambda s: self.convert(s, error_mode=mode, error_formatter=self._error_formatter),
+            required=required,
+        )
 
     def toolset(
         self,

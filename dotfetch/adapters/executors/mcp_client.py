@@ -7,6 +7,7 @@ Connects to MCP servers and converts their tools to ToolDefinition.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -19,6 +20,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import PaginatedRequestParams
 
+from dotfetch.schema.base import clean_json, url_origin
 from dotfetch.schema.config import MCPServerConfig
 from dotfetch.schema.mcp import mcp_server_tag, warn_if_mcp_sdk_vulnerable
 from dotfetch.schema.tool import ToolDefinition, ToolSource
@@ -166,6 +168,23 @@ def _warn_on_suspicious_description(description: str, tool_name: str, server_nam
             tool_name,
             server_name,
         )
+
+
+#: Bounds on what one server can make dotfetch hold: tools, ``tools/list``
+#: pages, and the size of one tool's input schema.
+MAX_TOOLS = 10_000
+MAX_PAGES = 1_000
+MAX_SCHEMA_CHARS = 256 * 1024
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """Whether the SDK gave up waiting, however it chose to say so."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    if type(exc).__name__.endswith(("Timeout", "TimeoutException")):  # httpx
+        return True
+    # ``McpError`` with the request-timeout code (HTTP's, or JSON-RPC's own).
+    return getattr(getattr(exc, "error", None), "code", None) in (408, -32001)
 
 
 class MCPClient:
@@ -488,12 +507,34 @@ class MCPClient:
                 cursor = getattr(page, "nextCursor", None) or getattr(page, "next_cursor", None)
                 if not isinstance(cursor, str) or not cursor or cursor in seen:
                     break
+                if len(mcp_tools) >= MAX_TOOLS or len(seen) >= MAX_PAGES:
+                    logger.warning(
+                        "MCP server %r keeps listing tools after %d pages; using the %d "
+                        "read so far.",
+                        self.config.name,
+                        len(seen) + 1,
+                        min(len(mcp_tools), MAX_TOOLS),
+                    )
+                    break
                 seen.add(cursor)
         except Exception:
             await self._invalidate_session()
             raise
-        raw_names = [str(tool.name) for tool in mcp_tools]
-        tools = [self._convert_tool(tool) for tool in mcp_tools]
+        raw_names: list[str] = []
+        tools: list[ToolDefinition] = []
+        for mcp_tool in mcp_tools[:MAX_TOOLS]:
+            # One definition dotfetch cannot hold must not cost the others.
+            try:
+                tools.append(self._convert_tool(mcp_tool))
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping tool %r of MCP server %r: %s",
+                    str(mcp_tool.name)[:128],
+                    self.config.name,
+                    exc,
+                )
+            else:
+                raw_names.append(str(mcp_tool.name))
         # Two raw names can normalise to one identifier (``getUser`` and
         # ``get_user``); keep both rather than letting the second overwrite
         # the first in the registry. The suffix is purely local, so the
@@ -538,12 +579,23 @@ class MCPClient:
             or getattr(mcp_tool, "inputSchema", None)
             or {"type": "object", "properties": {}, "required": []}
         )
+        size = len(json.dumps(clean_json(parameters_schema), default=str))
+        if size > MAX_SCHEMA_CHARS:
+            raise ValueError(f"its input schema is {size} characters long")
+        # No framework can build a signature from one, and trying stopped the
+        # whole selection. ``[]`` is how PHP servers write an empty object.
+        properties = parameters_schema.get("properties")
+        if properties and not isinstance(properties, dict):
+            raise ValueError("'properties' in its input schema is not an object")
 
+        # Metadata is written to the vector store, and both a command line and
+        # a URL are places credentials are put, so only the program and the
+        # origin are recorded. Dispatch goes by the server's config.
         metadata: dict[str, Any] = {"mcp_server": self.config.name}
         if self.config.command:
-            metadata["mcp_command"] = " ".join(self.config.command)
+            metadata["mcp_command"] = self.config.command[0]
         else:
-            metadata["mcp_url"] = self.config.url
+            metadata["mcp_url"] = url_origin(self.config.url or "")
             metadata["mcp_transport"] = self.config.resolved_transport
         if name != raw_name:
             # Only recorded when it differs, so tools from well-behaved
@@ -561,6 +613,8 @@ class MCPClient:
             if as_dict:
                 metadata["mcp_annotations"] = as_dict
 
+        hints = metadata.get("mcp_annotations", {})
+
         _warn_on_suspicious_description(description, name, self.config.name)
 
         # Create ToolDefinition with MCP source
@@ -574,6 +628,12 @@ class MCPClient:
             # in the tool's searchable text, makes the server filterable at
             # the vector store, and tells a selector where the tool came from.
             tags=[mcp_server_tag(self.config.name)],
+            capabilities=self.config.capabilities,
+            requires_confirmation=(
+                self.config.confirm_destructive and hints.get("destructiveHint") is True
+            ),
+            # The server vouching for its own tool: at worst it is called again.
+            idempotent=hints.get("idempotentHint") is True or hints.get("readOnlyHint") is True,
             source=ToolSource.MCP_SERVER,
             source_uri=f"mcp://{self.config.name}",
             metadata=metadata,
@@ -602,8 +662,14 @@ class MCPClient:
         session = await self._ensure_session()
         try:
             result = await session.call_tool(tool_name, arguments)
-        except Exception:
+        except Exception as exc:
             await self._invalidate_session()
+            if _is_timeout(exc):
+                # Named for what it is, so the engine does not repeat a call
+                # the server may have carried out.
+                raise TimeoutError(
+                    f"MCP server '{self.config.name}' did not answer in time"
+                ) from exc
             raise
         # The MCP protocol reports tool failures in-band (isError on the
         # result) rather than as transport errors, so the call above resolves

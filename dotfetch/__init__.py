@@ -16,6 +16,7 @@ from dotfetch.core.default import (
     fetch,
     register,
 )
+from dotfetch.core.executor import ToolInputError
 from dotfetch.core.fetcher import DotFetch, create_default_fetcher
 from dotfetch.core.invocation import current_tool_invocation
 from dotfetch.integrations.agent_framework_bridge import (
@@ -156,7 +157,7 @@ def __getattr__(name: str) -> "Any":
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__version__ = "0.28.0"
+__version__ = "0.29.0"
 __all__ = [
     "DotFetch",
     "StreamingToolCallAccumulator",
@@ -200,5 +201,6 @@ __all__ = [
     "ToolCost",
     "ToolDefinition",
     "ToolHealth",
+    "ToolInputError",
     "ToolSource",
 ]

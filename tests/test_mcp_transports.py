@@ -198,7 +198,7 @@ async def test_remote_roundtrip(served: tuple[_Served, DotFetch]) -> None:
             "find_relevant_tools",
         ]
         remote = next(t for t in tools if t.name == "add_numbers")
-        assert remote.metadata["mcp_url"] == running.url
+        assert running.url.startswith(remote.metadata["mcp_url"] + "/")  # origin only
         assert remote.metadata["mcp_transport"] == running.transport
 
         found = _text(

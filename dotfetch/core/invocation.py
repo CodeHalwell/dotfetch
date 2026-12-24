@@ -19,7 +19,7 @@ the same handler still works when called with no framework at all --
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -36,7 +36,7 @@ def current_tool_invocation() -> ToolInvocationContext | None:
 
 
 @contextmanager
-def tool_invocation(context: ToolInvocationContext) -> Iterator[ToolInvocationContext]:
+def tool_invocation(context: ToolInvocationContext) -> Generator[ToolInvocationContext, None, None]:
     """Expose ``context`` to tool handlers executed inside this block."""
     token = _CURRENT.set(context)
     try:

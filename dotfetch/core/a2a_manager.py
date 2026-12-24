@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from dotfetch.adapters.embedders.base import embed_query
@@ -92,6 +93,11 @@ def _entries(agent: A2AAgentDefinition) -> list[ToolDefinition]:
     return entries
 
 
+# Named here because ``list`` inside the class is its method.
+_Agents = list[A2AAgentDefinition]
+_ScoredAgents = list[tuple[A2AAgentDefinition, float]]
+
+
 class A2AManager:
     """Holds registered A2A agents, indexes them and routes queries to them."""
 
@@ -100,8 +106,22 @@ class A2AManager:
         vector_store: VectorStoreAdapter,
         embedder: EmbeddingAdapter,
         sync_manager: SyncManager,
+        *,
+        prune_unowned: bool = False,
     ) -> None:
+        """
+        Args:
+            vector_store: Store the agents are indexed in.
+            embedder: Embedder for their searchable text.
+            sync_manager: Change detection, shared with the tools.
+            prune_unowned: Also delete the entries of agents this instance
+                never registered. Off by default: another instance may share
+                the store.
+        """
         self._vector_store = vector_store
+        self._prune_unowned = prune_unowned
+        # Rows this instance wrote, so that it can remove its own.
+        self._written: set[str] = set()
         self._embedder = embedder
         self._sync_manager = sync_manager
         self._agents: dict[str, A2AAgentDefinition] = {}
@@ -128,7 +148,7 @@ class A2AManager:
             self._generation += 1
         return removed
 
-    def list(self, namespace: str | None = None) -> list[A2AAgentDefinition]:
+    def list(self, namespace: str | None = None) -> _Agents:
         """Registered agents, optionally those of one namespace."""
         return [a for a in self._agents.values() if namespace is None or a.namespace == namespace]
 
@@ -167,7 +187,9 @@ class A2AManager:
                 embeddings = await self._embedder.embed_batch([e.description for e in batch])
                 await self._vector_store.add_tools(batch, embeddings, upsert=True)
                 synced += sum(1 for e in batch if e.metadata["entity_type"] == AGENT_ENTITY)
-        await self._prune({entry.name for entry in entries})
+        wanted = {entry.name for entry in entries}
+        await self._prune(wanted)
+        self._written = wanted
         if callable(set_metadata):
             await set_metadata(_EMBEDDER_KEY, embedder_id)
         # What this sync covered, not "everything": see ``_generation``.
@@ -175,7 +197,11 @@ class A2AManager:
         return synced
 
     async def _prune(self, wanted: set[str]) -> None:
-        """Delete index entries no registered agent owns."""
+        """Delete the entries of agents that are no longer registered."""
+        if not self._prune_unowned:
+            for name in self._written - wanted:
+                await self._vector_store.delete(name, A2A_AGENT_NAMESPACE)
+            return
         offset = 0
         stored: list[ToolDefinition] = []
         while True:
@@ -197,8 +223,8 @@ class A2AManager:
         query: str,
         limit: int = 3,
         score_threshold: float | None = None,
-        namespaces: list[str] | None = None,
-    ) -> list[tuple[A2AAgentDefinition, float]]:
+        namespaces: Sequence[str] | None = None,
+    ) -> _ScoredAgents:
         """The registered agents most relevant to ``query``, best first.
 
         An agent is scored by the best of its own entry and the pieces of its

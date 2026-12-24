@@ -17,6 +17,7 @@ from dotfetch.schema.a2a import (
     TaskRequest,
     a2a_agent_tag,
 )
+from dotfetch.schema.base import clean_json, redact_url
 from dotfetch.schema.tool import ToolDefinition, ToolSource
 
 if TYPE_CHECKING:
@@ -24,6 +25,49 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _SANITIZE_PATTERN = re.compile(r"[^a-z0-9_]+")
+
+#: Most bytes read from an agent for one response, and most skills taken from
+#: its card. An agent is a remote party, and both are read into memory whole.
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_SKILLS = 1_000
+
+
+class _CappedStream:
+    """A response body that fails once more than ``limit`` bytes have arrived."""
+
+    def __init__(self, stream: Any, limit: int) -> None:
+        self._stream = stream
+        self._limit = limit
+
+    async def __aiter__(self) -> Any:
+        received = 0
+        async for chunk in self._stream:
+            received += len(chunk)
+            if received > self._limit:
+                raise RuntimeError(f"response is larger than {self._limit} bytes")
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+async def _limit_response(response: Any) -> None:
+    """An httpx response hook, which runs before the body is read."""
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        # Not asked for, and a small compressed body can expand past any cap.
+        raise RuntimeError("response is compressed although identity was requested")
+    declared = response.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
+        raise RuntimeError(f"response is larger than {MAX_RESPONSE_BYTES} bytes")
+    if response.is_stream_consumed:
+        return
+
+    import httpx
+
+    class Capped(_CappedStream, httpx.AsyncByteStream):
+        pass
+
+    response.stream = Capped(response.stream, MAX_RESPONSE_BYTES)
 
 
 class A2AClient:
@@ -76,7 +120,10 @@ class A2AClient:
                     "agent '%s'; connections will be reclaimed by GC",
                     self.config.name,
                 )
-        client = httpx.AsyncClient()
+        client = httpx.AsyncClient(
+            headers={"Accept-Encoding": "identity"},
+            event_hooks={"response": [_limit_response]},
+        )
         self._http_clients[id(loop)] = (weakref.ref(loop), client)
         # Opportunistic cleanup of entries whose loops were garbage-collected
         # (same GC-reclaim caveat as above for any still-open clients).
@@ -129,15 +176,16 @@ class A2AClient:
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json()
-            self._agent_card = AgentCard(**data)
+            self._agent_card = AgentCard(**clean_json(response.json()))
             logger.info(
                 f"Discovered A2A agent: {self._agent_card.name} "
                 f"with {len(self._agent_card.skills)} skills"
             )
             return self._agent_card
         except Exception as e:
-            raise RuntimeError(f"Failed to discover A2A agent at {self._base_url}: {e}") from e
+            raise RuntimeError(
+                f"Failed to discover A2A agent at {redact_url(self._base_url)}: {e}"
+            ) from e
 
     def _generate_tool_name(self, skill_id: str) -> str:
         """
@@ -196,11 +244,13 @@ class A2AClient:
             # The one thing that tells this tool from another agent's: every
             # converted skill has the same single ``query`` parameter.
             tags=[a2a_agent_tag(self.config.name)],
+            capabilities=self.config.capabilities,
             source=ToolSource.A2A_AGENT,
             source_uri=f"a2a://{self.config.name}",
             metadata={
                 "a2a_agent": self.config.name,
-                "a2a_url": self._base_url,
+                # Stored with the tool; the config keeps the real one.
+                "a2a_url": redact_url(self._base_url),
                 "skill_id": skill.id,
                 "skill_name": skill.name,
                 "input_modes": skill.input_modes,
@@ -224,13 +274,30 @@ class A2AClient:
         if self._agent_card is None:
             raise RuntimeError("Failed to discover agent card")
 
-        return [self._skill_to_tool(skill) for skill in self._agent_card.skills]
+        skills = self._agent_card.skills
+        if len(skills) > MAX_SKILLS:
+            logger.warning(
+                "A2A agent %r lists %d skills; only the first %d are used.",
+                self.config.name,
+                len(skills),
+                MAX_SKILLS,
+            )
+        tools: list[ToolDefinition] = []
+        for skill in skills[:MAX_SKILLS]:
+            try:
+                tools.append(self._skill_to_tool(skill))
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping skill %r of A2A agent %r: %s", skill.id, self.config.name, exc
+                )
+        return tools
 
     async def send_task(
         self,
         skill_id: str,
         query: str,
         metadata: dict[str, Any] | None = None,
+        timeout_s: float = 30.0,
     ) -> dict[str, Any]:
         """
         Send a task to the A2A agent.
@@ -239,13 +306,18 @@ class A2AClient:
             skill_id: ID of the skill to invoke
             query: The query/input for the task
             metadata: Optional metadata for the task
+            timeout_s: How long to wait for the agent's answer
 
         Returns:
             Task response as a dictionary
 
         Raises:
+            TimeoutError: If the agent does not answer in time. The task may
+                still be running there.
             RuntimeError: If task execution fails
         """
+        import httpx
+
         try:
             # Build task request
             task_request = TaskRequest(
@@ -270,7 +342,7 @@ class A2AClient:
                     "id": 1,
                 },
                 headers=dict(self.config.headers) or None,
-                timeout=30.0,
+                timeout=timeout_s,
             )
             response.raise_for_status()
             result = response.json()
@@ -282,5 +354,7 @@ class A2AClient:
             task_result: dict[str, Any] = result.get("result", {})
             return task_result
 
+        except httpx.TimeoutException as e:
+            raise TimeoutError(f"A2A agent {self.config.name} did not answer in time") from e
         except Exception as e:
             raise RuntimeError(f"Failed to send task to A2A agent {self.config.name}: {e}") from e
