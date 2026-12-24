@@ -15,13 +15,14 @@ attaches the distributions and SHA-256 checksums to a GitHub Release.
 3. Check the metadata and review the exact notes that GitHub will receive:
 
    ```bash
-   python scripts/check_release.py --tag v0.28.0 --notes-file /tmp/release-notes.md
+   python scripts/check_release.py --tag v0.29.0 --notes-file /tmp/release-notes.md
    uv lock --check
    ```
 
 4. Run the relevant tests, including `tests/examples/` and
    `tests/frameworks/test_real_packages.py` with the optional SDKs installed.
-   Check `ruff check dotfetch examples scripts tests`, `uv build`,
+   Check `ruff check dotfetch examples scripts tests`,
+   `uvx ty@1.5.0 check dotfetch/core dotfetch/schema`, `uv build`,
    `uv tool run twine check dist/*`, and `npm run build` for the docs.
 5. Merge the release PR to `main` after CI passes, including the native SDK
    matrix and package build job. Preparing a release does not publish it.
@@ -53,6 +54,12 @@ Publishing an existing GitHub Release also triggers this workflow. Its tag
 must match the package version. The workflow publishes that tagged source to
 PyPI and attaches the artifacts to the existing release.
 
+Tagging, uploading to PyPI and creating the GitHub Release are separate jobs.
+The tag is pushed first, before any reviewer of the `pypi` environment is
+asked, so a run rejected at that point leaves the tag behind; retry that run,
+or delete the tag. Before the GitHub Release is created, the files PyPI serves
+are compared with the checksums of the ones built.
+
 Runs are serialized. A retry skips distributions already on the package index
 and repairs missing GitHub release assets; it never moves an existing tag.
 Uploading to an existing release replaces same-named distribution and checksum
@@ -76,7 +83,8 @@ Create both environments in **GitHub → Settings → Environments**; any config
 required reviewers must approve that environment before publication.
 
 No long-lived PyPI token is required. Only the publish jobs receive OIDC
-permission; only the production job can write tags and release assets.
+permission, and they cannot write to the repository; the two jobs that write
+the tag and the release assets cannot publish.
 
 ## Verify the published version
 
@@ -87,6 +95,6 @@ in a fresh environment:
 
 ```bash
 uv venv /tmp/dotfetch-release-check
-uv pip install --python /tmp/dotfetch-release-check/bin/python dotfetch==0.28.0
+uv pip install --python /tmp/dotfetch-release-check/bin/python dotfetch==0.29.0
 /tmp/dotfetch-release-check/bin/python -I -c 'import dotfetch; print(dotfetch.__version__)'
 ```
