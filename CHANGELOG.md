@@ -16,8 +16,8 @@ This release carries the fixes from a second security review, this time of
 **Upgrading from 0.28.0.**
 
 - **A call that timed out is not retried** unless its tool is registered with
-  `idempotent=True`. The first attempt may still be running, or have done its
-  work. Other failures are retried as before.
+  `idempotent=True`, even if the call sets `retry_count`. The first attempt may
+  still be running, or have done its work. Other failures are retried as before.
 - **Tools from MCP servers and A2A agents declare the `external_api`
   capability.** If you use `SecurityPolicy(allowed_capabilities=...)`, add
   `ToolCapability.EXTERNAL_API` or set `capabilities=` on the server's config;
@@ -98,7 +98,8 @@ This release carries the fixes from a second security review, this time of
 ### Fixed
 
 - A2A-backed tools honour `timeout_ms`, retries, the circuit breaker and health
-  tracking. They are retried only if idempotent, or if `retry_count` is given.
+  tracking. A failed one is retried only if idempotent, or if the call sets
+  `retry_count`.
 - A half-open circuit breaker lets one call through to test the tool, not every
   call that arrives at once.
 - Deeply nested arguments and schemas fail cleanly rather than raising

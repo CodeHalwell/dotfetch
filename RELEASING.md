@@ -59,8 +59,11 @@ The tag is pushed first, before any reviewer of the `pypi` environment is
 asked, so a run rejected at that point leaves the tag behind; retry that run,
 or, if that version was never uploaded, delete the tag with
 `git push origin --delete v<version>`. It also means anyone able to run the
-workflow on `main` can create the tag without that approval. Before the GitHub Release is created, the files PyPI serves
-are compared with the checksums of the ones built.
+workflow on `main` can create the tag without that approval.
+
+Before the GitHub Release is created, the files PyPI serves are compared with
+the checksums of the ones built. That waits about two minutes for PyPI to list
+them; if it takes longer, re-run the failed job.
 
 Runs are serialized. A retry skips distributions already on the package index
 and repairs missing GitHub release assets; it never moves an existing tag.

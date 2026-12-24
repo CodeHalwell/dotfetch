@@ -60,7 +60,7 @@ class ToolCall(BaseModel):
         default=0,
         ge=0,
         le=5,
-        description="Per-call retry override; zero disables retries. When omitted, use the executor's configured retries.",
+        description="Per-call retry override; zero disables retries. When omitted, use the executor's configured retries. A call that timed out is retried only if its tool is idempotent, whatever this says.",
     )
     require_confirmation: bool | None = None
 

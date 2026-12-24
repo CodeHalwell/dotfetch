@@ -559,6 +559,24 @@ def _replace_surrogates(value: Any) -> Any:
 #: store predicates.
 NAMESPACE_PATTERN = r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]+$"
 
+#: Longest namespace a tool or skill may be given.
+NAMESPACE_MAX = 200
+
+#: Prefix of the namespaces the pieces of long text are indexed in, beside the
+#: entry they were cut from. See :mod:`dotfetch.core.chunks`.
+CHUNK_NAMESPACE = "__chunks__"
+
+
+def check_namespace_length(namespace: str) -> str:
+    """Hold a namespace to :data:`NAMESPACE_MAX`, not counting the chunk prefix.
+
+    An entry's pieces are stored under its own namespace with that prefix in
+    front, so counting it would let an entry in that could not be indexed.
+    """
+    if len(namespace.removeprefix(CHUNK_NAMESPACE)) > NAMESPACE_MAX:
+        raise ValueError(f"a namespace may have at most {NAMESPACE_MAX} characters")
+    return namespace
+
 
 def redact_url(url: str) -> str:
     """``url`` without the parts that carry credentials: userinfo, query and fragment."""

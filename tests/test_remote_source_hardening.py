@@ -18,7 +18,7 @@ from dotfetch.adapters.embedders.nomic import NomicEmbedder
 from dotfetch.adapters.embedders.sentence_transformers import SentenceTransformersEmbedder
 from dotfetch.adapters.embedders.simple import SimpleEmbedder
 from dotfetch.adapters.rerankers.cross_encoder import CrossEncoderReranker
-from dotfetch.core.chunks import chunk_parent, tool_chunks
+from dotfetch.core.chunks import chunk_parent, skill_chunks, tool_chunks
 from dotfetch.core.security import SecurityPolicy
 from dotfetch.schema.config import (
     A2AAgentConfig,
@@ -29,6 +29,7 @@ from dotfetch.schema.config import (
 )
 from dotfetch.schema.execution import ExecutionStatus
 from dotfetch.schema.query import ConversationContext, ToolQuery
+from dotfetch.schema.skill import Skill
 from dotfetch.skills import install_to
 from dotfetch.skills.loader import SkillParseError, load_skill, load_skills_from_directory
 
@@ -190,6 +191,24 @@ class TestRemoteTools:
         (warning,) = await warnings_with(ToolCapability.READ_DATA)
         assert "2 tools" in warning and "library" in warning and "external_api" in warning
         assert await warnings_with(ToolCapability.EXTERNAL_API) == []
+
+    @pytest.mark.asyncio
+    async def test_the_longest_namespace_allowed_can_be_indexed(self) -> None:
+        """A long text is stored in pieces, whose own namespace has a prefix."""
+        longest, text = "n" * 200, "Looks up facts about a topic. " * 60
+        fetcher = DotFetch(embedder=SimpleEmbedder())
+        tool = _tool("lookup", namespace=longest, description=text)
+        assert tool_chunks(tool)
+        await fetcher.add_tool(tool, handler=lambda: "found")
+        await fetcher.sync()  # used to fail, and every sync after it
+        assert len(await fetcher.retrieve_tools("facts about a topic", limit=1)) == 1
+
+        skill = Skill(name="facts", namespace=longest, description=text[:200], content=text)
+        assert skill_chunks(skill)
+        for make in (_tool, Skill):
+            options = {} if make is _tool else {"description": text[:200], "content": text}
+            with pytest.raises(ValueError, match="200 characters"):
+                make(name="facts", namespace=longest + "n", **options)
 
     def test_text_a_store_cannot_hold_is_repaired(self) -> None:
         tool = _tool("lookup", tags=["bad \ud800 tag"], metadata={"skill": "x\udfff"})

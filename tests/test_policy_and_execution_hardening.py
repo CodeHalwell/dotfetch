@@ -372,9 +372,10 @@ class TestPatternAnalysis:
         for pattern in [*_EVERY_NODE, *newer]:
             assert patterns._parse(pattern) is not None, pattern
 
+    @pytest.mark.parametrize("exponential", ["(a+)+$"])
     @pytest.mark.parametrize("change", ["renamed", "reshaped", "reordered"])
     def test_a_parser_it_does_not_recognise_fails_closed(
-        self, monkeypatch: pytest.MonkeyPatch, change: str
+        self, monkeypatch: pytest.MonkeyPatch, change: str, exponential: str
     ) -> None:
         parse = patterns._sre_parser.parse
 
@@ -392,7 +393,7 @@ class TestPatternAnalysis:
         # The module's reference only: ``re`` itself still needs the real one.
         monkeypatch.setattr(patterns, "_sre_parser", SimpleNamespace(parse=changed))
         with pytest.raises(UnsafePatternError):  # what callers know how to handle
-            compile_schema_pattern("(?=a)(a+)+$")
+            compile_schema_pattern("(?=a)" + exponential)
         plain = compile_schema_pattern("^a+$")  # needs no analysis to be safe
         assert plain.linear and plain.search("aaa") and not plain.search("ab")
 

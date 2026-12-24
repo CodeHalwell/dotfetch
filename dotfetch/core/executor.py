@@ -859,6 +859,10 @@ class ExecutionEngine:
         A remote agent's task is not repeated unless the caller asks or the
         tool is marked idempotent: a failure reported by an agent does not say
         how much of the task it had already done.
+
+        This is not consulted for a call that timed out. That is repeated only
+        if the tool is idempotent, whatever ``retry_count`` says: the first
+        attempt may still be running.
         """
         from dotfetch.schema.tool import ToolSource
 
