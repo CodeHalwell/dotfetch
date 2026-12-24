@@ -7,6 +7,133 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-24
+
+This release carries the fixes from a second security review, this time of
+0.28.0. Several of them change what a call does by default, so read
+"Upgrading" before you deploy it.
+
+**Upgrading from 0.28.0.**
+
+- **A call that timed out is not retried** unless its tool is registered with
+  `idempotent=True`. The first attempt may still be running, or have done its
+  work. Other failures are retried as before.
+- **Tools from MCP servers and A2A agents declare the `external_api`
+  capability.** If you use `SecurityPolicy(allowed_capabilities=...)`, add
+  `ToolCapability.EXTERNAL_API` or set `capabilities=` on the server's config;
+  otherwise they are now hidden and refused.
+- **MCP tools their server marks `destructiveHint` need confirmation.** Turn
+  that off with `MCPServerConfig(confirm_destructive=False)`.
+- **`allowed_domains` judges any `scheme://` URL**, not only `http` and
+  `https`, and refuses `data:` URIs.
+- **`SecurityPolicy(require_confirmation=[])` means no patterns.** It used to
+  bring the default ones back.
+- **`pattern` and local `$ref`s in a tool's schema are enforced** where they
+  used to be skipped, so arguments that break them now fail validation.
+- **A model id that names something in the working directory is refused.** Write
+  a local model as a path: absolute, or starting with `./`.
+- **`ExecutionConfig(enable_sandbox=..., sandbox_type=...)` raises.** The
+  options never did anything; delete them.
+- **The bundled Anthropic clients run only the tools they offered.** Pass
+  `tools=` to `execute_tool_calls()` for a response made another way.
+- **`sync_mcp_servers()` and agent syncs leave rows they did not write** in a
+  shared store, unless `prune_on_sync` is set.
+- **A namespace is 1 to 200 characters** with no control characters.
+- **MCP tools are embedded again once**, because their stored metadata changed.
+
+### Security
+
+- `allowed_domains` could be bypassed by a URL whose host a client reads
+  differently from the policy, for example one with a quote, angle bracket or
+  space before an `@`. URLs are now read every way a client might, and every
+  host found has to be allowed.
+- `SentenceTransformersEmbedder`, `NomicEmbedder` and `CrossEncoderReranker`
+  loaded a model from a directory of the same name in the working directory,
+  and ran the code in it, even without `trust_remote_code`. Such an id is now
+  refused.
+- An MCP server could replace the definition of a local tool with the same
+  name, its confirmation flag included, if it was added while a sync was in
+  progress. A name that is taken is now refused at registration, for MCP and
+  A2A tools alike, and a tool whose definition changes between discoveries is
+  logged.
+- `DotFetchApprovalMiddleware` matched its patterns against the alias Agent
+  Framework knows a tool by, so a pattern stopped applying once two namespaces
+  shared a tool name. It now matches the tool's own name as well.
+- A schema `pattern` with exponential backtracking could stall the process
+  through the framework adapters, and some passed the executor's check.
+  Patterns now run on the linear-time engine that ships with Pydantic; those it
+  cannot express (lookaround, backreferences) run only on input short enough to
+  be safe.
+- `SecurityPolicy(deny_undeclared_capabilities=True)` also refuses and hides
+  tools that declare no capabilities. Without it `allowed_capabilities` lets
+  them through, as before.
+- `serve_mcp()` and `create_mcp_server()` take `allow=[...]`, the only tools
+  clients may find or run, whatever the mode. `expose` only chooses what is
+  listed. The HTTP transports take `auth_token`, required as a bearer token.
+  On the command line: `serve-mcp --allow` and `--auth-token-file`.
+- The A2A server no longer serves `/docs`, `/redoc` and `/openapi.json`, which
+  its token did not cover; returns no internal error text; and refuses bodies
+  over 10 MB. Neither server tells a remote caller how to skip approval.
+- LangGraph: when several tool calls in one message share an id, an approval
+  cannot be matched to one of them, so a gated call is not run. One approval
+  used to run them all.
+- An A2A agent card or MCP listing with a lone surrogate in its text could make
+  every later sync or retrieval fail. Text that cannot be stored is repaired,
+  a malformed skill or tool is skipped with a warning, and the size of cards,
+  listings and schemas is limited.
+- A tool the vector store returns is replaced by the local registration of the
+  same name, so another writer to a shared store cannot change its schema,
+  capabilities or description. Pieces of long descriptions must match the tool
+  they claim to belong to.
+- Credentials in URLs and command lines are kept out of tool metadata, logs,
+  `repr()`, error messages and embedder ids. MCP tools record the program and
+  the server's origin only. An existing `CachedEmbedder` file is made readable
+  by its owner only.
+- The skills loader refuses a `SKILL.md` linked to some other file, YAML
+  aliases, and files over 1 MB. Linked skill directories still load.
+- `install-skill --overwrite` replaces an earlier install and nothing else. In
+  a checkout of dotfetch with `--target .` it deleted the source package.
+- Log warnings no longer include the user's query.
+
+### Fixed
+
+- A2A-backed tools honour `timeout_ms`, retries, the circuit breaker and health
+  tracking. They are retried only if idempotent, or if `retry_count` is given.
+- A half-open circuit breaker lets one call through to test the tool, not every
+  call that arrives at once.
+- Deeply nested arguments and schemas fail cleanly rather than raising
+  `RecursionError`. A schema nested more than 100 levels is rejected.
+- `RateLimiter` counts correctly when used from several threads, is unaffected
+  by changes to the system clock, and can be built without a config. It raised
+  `NameError`.
+- A tool with a parameter called `model_config` works in the frameworks that
+  build a Pydantic model from it, and an MCP tool whose schema's `properties`
+  is not an object is skipped. Either could stop a LlamaIndex, Google ADK or
+  Agent Framework selection being built at all. An imported tool that Haystack,
+  DSPy or another framework refuses is likewise left out by itself.
+- `data:` in ordinary text ("data: revenue rose") is no longer taken for a URI.
+- Chroma's `api_key` is passed on when the store is built from configuration.
+- `OpenAIEmbedder` and `AzureOpenAIEmbedder` have `embed_query`, like the
+  others.
+
+### Added
+
+- `ToolInputError`: raise it from a handler when the arguments are at fault.
+  The call is not retried and does not count towards the circuit breaker.
+- `register(idempotent=True)` and `ToolDefinition.idempotent`. MCP tools take it
+  from their server's `idempotentHint` and `readOnlyHint`.
+- `capabilities` on `MCPServerConfig` and `A2AAgentConfig`.
+
+### Repository
+
+- CI runs the MCP and A2A tests it used to skip, and type-checks `core/` and
+  `schema/`.
+- A weekly job reports known advisories in the locked dependencies.
+- Publishing is split so that the job with the PyPI credential cannot write to
+  the repository, and the files PyPI serves are checked against the build.
+- The lock moves `mem0ai` and `claude-agent-sdk` to fixed releases, and
+  `transformers` off a yanked one.
+
 ## [0.28.0] - 2026-12-11
 
 This release carries the fixes from a security audit of 0.27.0, makes
@@ -6174,7 +6301,9 @@ adapters, and the provider dialects agree with it.
 - LLM SDK compatibility guide
 - Architecture diagrams
 
-[Unreleased]: https://github.com/CodeHalwell/Agent-Gantry/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/CodeHalwell/dotfetch/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/CodeHalwell/dotfetch/compare/v0.28.0...v0.29.0
+[0.28.0]: https://github.com/CodeHalwell/dotfetch/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/CodeHalwell/Agent-Gantry/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/CodeHalwell/Agent-Gantry/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/CodeHalwell/Agent-Gantry/compare/v0.24.0...v0.25.0
