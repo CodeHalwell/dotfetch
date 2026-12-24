@@ -421,6 +421,8 @@ class DotFetch:
         # their persistent connections can be reused by handlers and closed on
         # close(). Keyed by namespace-qualified config name.
         self._direct_mcp_clients: dict[str, Any] = {}
+        # Servers and agents whose tools the policy hides, each reported once.
+        self._reported_hidden: set[str] = set()
         # Framework-agnostic post-execution callbacks (see on_tool_call).
         self._tool_call_callbacks: list[Callable[..., Any]] = []
         self._initialized = False
@@ -2450,7 +2452,31 @@ class DotFetch:
             # the definition up in the registry.
             self._registry.register_tool(tool, make_handler(tool))
             accepted.append(tool)
+        self._report_hidden(f"MCP server '{client.config.name}'", accepted)
         return accepted
+
+    def _report_hidden(self, origin: str, tools: list[ToolDefinition]) -> None:
+        """Say, once for each ``origin``, that the security policy hides its tools.
+
+        Imported tools declare ``external_api`` without anyone having asked for
+        it, so a policy that leaves it out would otherwise show as a server
+        that connects, syncs and is never found by any query.
+        """
+        missing_capabilities = getattr(self._security_policy, "missing_capabilities", None)
+        if missing_capabilities is None or origin in self._reported_hidden:
+            return
+        hidden = [missing for tool in tools if (missing := missing_capabilities(tool))]
+        if not hidden:
+            return
+        self._reported_hidden.add(origin)
+        logger.warning(
+            "%d tools from %s are hidden and refused: the security policy's "
+            "allowed_capabilities does not include %s. Add it there, or set "
+            "capabilities= on the config this source was added with.",
+            len(hidden),
+            origin,
+            ", ".join(sorted(set().union(*hidden))),
+        )
 
     async def _remove_stale_mcp_tools(self, client: Any, tools: list[ToolDefinition]) -> None:
         """Remove this server's previously registered tools that its latest
@@ -3057,6 +3083,7 @@ class DotFetch:
                 continue
             taken.add(tool.name)
             accepted.append(tool)
+        self._report_hidden(f"A2A agent '{config.name}'", accepted)
 
         # Add all tools first, then sync once (avoids per-tool full syncs)
         self._enqueue(accepted)

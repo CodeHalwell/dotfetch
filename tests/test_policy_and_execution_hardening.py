@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
+import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -15,8 +18,10 @@ import dotfetch
 from dotfetch import DotFetch, ToolCall, ToolCapability, ToolInputError
 from dotfetch.core.rate_limiter import RateLimiter
 from dotfetch.core.security import PermissionDeniedError, SecurityPolicy
+from dotfetch.schema import patterns
 from dotfetch.schema.config import DotFetchConfig, ExecutionConfig, RateLimitConfig
 from dotfetch.schema.execution import ExecutionStatus
+from dotfetch.schema.patterns import UnsafePatternError, compile_schema_pattern
 from dotfetch.schema.query import ConversationContext, ToolQuery
 
 
@@ -101,7 +106,8 @@ class TestAllowedDomains:
                 except Exception:  # noqa: BLE001 - the client refuses it, so nothing is sent
                     continue
                 reached += host == "ok.example"
-                assert not host.endswith("evil.com"), url
+                # The only ``.com`` any of these pieces can spell is the bad one.
+                assert host.rpartition(".")[2] != "com", url
         assert reached > 20  # the check above saw real URLs
 
     def test_long_input_is_judged_quickly(self, policy: SecurityPolicy) -> None:
@@ -342,3 +348,73 @@ class TestRateLimiter:
         now = time.monotonic()
         monkeypatch.setattr(time, "monotonic", lambda: now + 61)
         await limiter.acquire("tool")
+
+
+#: One pattern for each kind of node the analysis of a pattern looks at.
+_EVERY_NODE = [
+    "a", "[^a]", "[a-z]", ".", "(?s:.)", "^a$", r"\Aa\Z", r"\bword\B", r"(a)\1",
+    "a*", "a*?", "a{2,5}", "(?:a|b)", "(?i:ab)", "(?=a)", "(?!a)", "(?<=a)b", "(?!)", "(a)?(?(1)b|c)",
+]  # fmt: skip
+
+
+class TestPatternAnalysis:
+    """The analysis reads CPython's private parse tree, which may change."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_cache(self) -> Any:
+        compile_schema_pattern.cache_clear()
+        yield
+        compile_schema_pattern.cache_clear()
+
+    def test_this_python_parses_patterns_the_way_the_analysis_expects(self) -> None:
+        """Fails on a Python whose parser changed, before anything is judged by it."""
+        newer = ["a*+", "(?>a+)"] if sys.version_info >= (3, 11) else []
+        for pattern in [*_EVERY_NODE, *newer]:
+            assert patterns._parse(pattern) is not None, pattern
+
+    @pytest.mark.parametrize("change", ["renamed", "reshaped", "reordered"])
+    def test_a_parser_it_does_not_recognise_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        parse = patterns._sre_parser.parse
+
+        def changed(pattern: str) -> Any:
+            tree = parse(pattern)
+            for index, (op, arg) in enumerate(list(tree)):
+                if str(op) == "MAX_REPEAT":
+                    tree[index] = {
+                        "renamed": ("GREEDY_REPEAT", arg),
+                        "reshaped": (op, (arg,)),
+                        "reordered": (op, (arg[2], arg[0], arg[1])),
+                    }[change]
+            return tree
+
+        # The module's reference only: ``re`` itself still needs the real one.
+        monkeypatch.setattr(patterns, "_sre_parser", SimpleNamespace(parse=changed))
+        with pytest.raises(UnsafePatternError):  # what callers know how to handle
+            compile_schema_pattern("(?=a)(a+)+$")
+        plain = compile_schema_pattern("^a+$")  # needs no analysis to be safe
+        assert plain.linear and plain.search("aaa") and not plain.search("ab")
+
+    def test_both_engines_read_ordinary_patterns_alike(self) -> None:
+        ordinary = [
+            r"^[a-z0-9]+(?:-[a-z0-9]+)*$", r"^\d{4}-\d{2}-\d{2}$", r"^[^@\s]+@[^@\s]+\.[a-z]{2,}$",
+            r"^(?:https?|ftp)://", r"^[A-Z]{2}\d{6}$", r"^#?[0-9a-fA-F]{6}$", r"\S", r"^\w+$",
+            r"^(\+\d{1,3})?\d{7,}$", r"(?i)^(yes|no)$", r"^v?\d+(\.\d+){0,2}$", r"\bcat\b",
+            r"^[\w.\-]{1,20}\Z", r"^$", r"^[^/]+$", r"^\s*$", r"é+",
+        ]  # fmt: skip
+        values = [
+            "", " ", "a", "ab-c1", "ab--c", "2026-12-24", "2026-1-1", "a@b.co", "a b@c.de", "https://x",
+            "GB123456", "gb123456", "#a0B1c2", "+441234567", "YES", "nope", "v1.2.3", "1.2.3.4",
+            "a cat sat", "concat", "café", "x/y", "\t\n", "a_b.c-d", "٣", "x" * 21,
+        ]  # fmt: skip
+        for pattern in ordinary:
+            compiled = compile_schema_pattern(pattern)
+            assert compiled.linear, pattern
+            for value in values:
+                assert compiled.search(value) == bool(re.search(pattern, value)), (pattern, value)
+
+    def test_dollar_means_the_end_as_it_does_in_json_schema(self) -> None:
+        """The one everyday difference, and the stricter reading of the two."""
+        assert re.search("^a$", "a\n")
+        assert not compile_schema_pattern("^a$").search("a\n")

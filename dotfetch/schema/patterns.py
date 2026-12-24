@@ -13,6 +13,15 @@ static analysis finds nothing exponential in them.
 
 Either way the input length is capped at what the pattern can afford, by
 :func:`pattern_input_limit`.
+
+The two engines agree on everyday patterns. Where they do not, ``$`` matches
+only at the very end, as JSON Schema has it, where ``re`` also allows a newline
+after it; and a few characters are classed differently (``re`` counts ``²`` as
+``\\w``, Rust the zero-width joiner).
+
+The analysis reads the parse tree of CPython's private ``re._parser``. A tree
+with anything in it this module does not recognise is treated as no tree at
+all: the linear engine still runs the pattern, and ``re`` is not trusted to.
 """
 
 from __future__ import annotations
@@ -54,6 +63,16 @@ _MAX_CHOICE_BITS = 20.0
 #: pattern: ``(a{1,99}){1,99}`` backtracks like ``(a+)+`` for any input that
 #: matters.
 _UNBOUNDED_REPEAT = 16
+
+#: Every kind of node the analysis knows, other than the repeats and groups it
+#: looks inside.
+_LEAVES = frozenset(
+    {"LITERAL", "NOT_LITERAL", "IN", "ANY", "ANY_ALL", "AT", "GROUPREF", "FAILURE"}
+)
+_REPEATS = frozenset({"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"})
+_GROUPS = frozenset(
+    {"SUBPATTERN", "ATOMIC_GROUP", "BRANCH", "ASSERT", "ASSERT_NOT", "GROUPREF_EXISTS"}
+)
 
 #: Characters the degree estimate tries, alongside every literal the pattern
 #: itself names: one from each class a real pattern is likely to repeat.
@@ -514,10 +533,41 @@ def _flags(parsed: Any) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _understood(parsed: Any, depth: int = 0) -> bool:
+    """Whether every node of a parse tree is of a kind and shape known here.
+
+    An unknown node would otherwise add nothing to the estimates, and so make
+    a dangerous pattern look safe.
+    """
+    if depth > 64:
+        return True  # past what the analysis reads; it assumes the worst there
+    for item in parsed:
+        op, arg = item
+        name = str(op)
+        if name in _REPEATS:
+            low, high, body = arg
+            if not (isinstance(low, int) and isinstance(high, int)):
+                return False
+            if not _understood(body, depth + 1):
+                return False
+        elif name in _GROUPS:
+            if name == "SUBPATTERN" and not isinstance(arg[1], int):
+                return False
+            if not all(_understood(child, depth + 1) for child in _children(item)):
+                return False
+        elif name not in _LEAVES:
+            return False
+    return True
+
+
 def _parse(pattern: str) -> Any:
+    """The parse tree of ``pattern``, or ``None`` if there is none to rely on."""
     try:
-        return _sre_parser.parse(pattern)
+        parsed = _sre_parser.parse(pattern)
+        return parsed if _understood(parsed) else None
     except (re.error, RecursionError, OverflowError, ValueError):
+        return None
+    except (AttributeError, IndexError, TypeError):  # a shape this does not know
         return None
 
 
@@ -543,7 +593,9 @@ def compile_schema_pattern(pattern: str) -> SchemaPattern:
                 pattern, matcher, linear=True, limit=_linear_limit(pattern, parsed)
             )
     compiled = re.compile(pattern)
-    if parsed is None or _choice_bits(parsed, bool(_flags(parsed))) == math.inf:
+    if parsed is None:
+        raise UnsafePatternError("its worst case cannot be worked out on this Python")
+    if _choice_bits(parsed, bool(_flags(parsed))) == math.inf:
         raise UnsafePatternError(
             "nested or ambiguous repetition can take exponential time; "
             "rewrite it without a repeat inside a repeat"

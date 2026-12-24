@@ -109,11 +109,12 @@ class _AnthropicDotFetchClient:
         return [t.tool for t in result.tools]
 
     async def _create(
-        self, model: str, tools: list[ToolDefinition] | None, **request_kwargs: Any
+        self, model: str, tools: list[ToolDefinition] | None, /, **request_kwargs: Any
     ) -> Any:
         """``messages.create`` plus best-effort token-usage accounting.
 
-        ``tools`` are the fetcher's; a caller's own arrive in ``request_kwargs``.
+        ``tools`` are the fetcher's; a caller's own arrive in ``request_kwargs``
+        under the same name, which is why it is positional-only here.
         """
         # Only include `tools` when the list is non-empty: an empty list is
         # treated by the Anthropic API like tool_choice="none" — it still

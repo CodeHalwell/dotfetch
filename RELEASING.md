@@ -57,7 +57,9 @@ PyPI and attaches the artifacts to the existing release.
 Tagging, uploading to PyPI and creating the GitHub Release are separate jobs.
 The tag is pushed first, before any reviewer of the `pypi` environment is
 asked, so a run rejected at that point leaves the tag behind; retry that run,
-or delete the tag. Before the GitHub Release is created, the files PyPI serves
+or, if that version was never uploaded, delete the tag with
+`git push origin --delete v<version>`. It also means anyone able to run the
+workflow on `main` can create the tag without that approval. Before the GitHub Release is created, the files PyPI serves
 are compared with the checksums of the ones built.
 
 Runs are serialized. A retry skips distributions already on the package index

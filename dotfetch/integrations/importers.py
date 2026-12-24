@@ -216,6 +216,7 @@ async def register_langchain_tools(
     *,
     namespace: str = "langchain",
     tags: list[str] | None = None,
+    idempotent: bool = False,
 ) -> int:
     """Register existing LangChain ``BaseTool``/``StructuredTool`` objects into dotfetch.
 
@@ -239,6 +240,8 @@ async def register_langchain_tools(
         tools: LangChain ``BaseTool`` (or ``StructuredTool``) instances.
         namespace: dotfetch namespace to register the tools under.
         tags: Tags applied to every imported tool.
+        idempotent: Whether repeating a call to any of these tools is harmless.
+            A call that timed out is retried only if so.
 
     Returns:
         Number of tools successfully registered. Tools that aren't a
@@ -285,6 +288,7 @@ async def register_langchain_tools(
                 exc_info=True,
             )
             continue
+        tool_def.idempotent = idempotent
         if await _register_converted(fetcher, tool_def, handler, seen):
             registered += 1
     return registered
@@ -383,6 +387,7 @@ async def register_crewai_tools(
     *,
     namespace: str = "crewai",
     tags: list[str] | None = None,
+    idempotent: bool = False,
 ) -> int:
     """Register existing CrewAI ``crewai.tools.BaseTool`` objects into dotfetch.
 
@@ -406,6 +411,8 @@ async def register_crewai_tools(
         tools: CrewAI ``BaseTool`` instances.
         namespace: dotfetch namespace to register the tools under.
         tags: Tags applied to every imported tool.
+        idempotent: Whether repeating a call to any of these tools is harmless.
+            A call that timed out is retried only if so.
 
     Returns:
         Number of tools successfully registered. Tools that aren't a
@@ -442,6 +449,7 @@ async def register_crewai_tools(
                 exc_info=True,
             )
             continue
+        tool_def.idempotent = idempotent
         if await _register_converted(fetcher, tool_def, handler, seen):
             registered += 1
     return registered
@@ -534,6 +542,7 @@ async def register_llamaindex_tools(
     *,
     namespace: str = "llamaindex",
     tags: list[str] | None = None,
+    idempotent: bool = False,
 ) -> int:
     """Register existing LlamaIndex ``FunctionTool`` objects into dotfetch.
 
@@ -553,6 +562,8 @@ async def register_llamaindex_tools(
         tools: LlamaIndex ``FunctionTool`` instances.
         namespace: dotfetch namespace to register the tools under.
         tags: Tags applied to every imported tool.
+        idempotent: Whether repeating a call to any of these tools is harmless.
+            A call that timed out is retried only if so.
 
     Returns:
         Number of tools successfully registered. Tools that aren't a
@@ -591,6 +602,7 @@ async def register_llamaindex_tools(
                 exc_info=True,
             )
             continue
+        tool_def.idempotent = idempotent
         if await _register_converted(fetcher, tool_def, handler, seen):
             registered += 1
     return registered

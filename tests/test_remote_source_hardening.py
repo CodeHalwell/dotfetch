@@ -19,6 +19,7 @@ from dotfetch.adapters.embedders.sentence_transformers import SentenceTransforme
 from dotfetch.adapters.embedders.simple import SimpleEmbedder
 from dotfetch.adapters.rerankers.cross_encoder import CrossEncoderReranker
 from dotfetch.core.chunks import chunk_parent, tool_chunks
+from dotfetch.core.security import SecurityPolicy
 from dotfetch.schema.config import (
     A2AAgentConfig,
     DotFetchConfig,
@@ -162,6 +163,33 @@ class TestRemoteTools:
         assert A2AAgentConfig(name="a", url="https://a.example").capabilities == [
             ToolCapability.EXTERNAL_API
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_policy_that_hides_a_servers_tools_says_so_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        pytest.importorskip("mcp")
+        remote = [
+            _tool(name, source=ToolSource.MCP_SERVER, capabilities=[ToolCapability.EXTERNAL_API])
+            for name in ("lookup", "search")
+        ]
+        monkeypatch.setattr(
+            "dotfetch.adapters.executors.mcp_client.MCPClient",
+            lambda config, *a, **k: _FakeMCPClient(config, remote),
+        )
+        config = MCPServerConfig(name="library", command=["x"])
+
+        async def warnings_with(*allowed: ToolCapability) -> list[str]:
+            caplog.clear()
+            policy = SecurityPolicy(allowed_capabilities=allowed)
+            fetcher = DotFetch(embedder=SimpleEmbedder(), security_policy=policy)
+            for _ in range(2):
+                await fetcher.add_mcp_server(config)
+            return [r.getMessage() for r in caplog.records if "allowed_capabilities" in r.message]
+
+        (warning,) = await warnings_with(ToolCapability.READ_DATA)
+        assert "2 tools" in warning and "library" in warning and "external_api" in warning
+        assert await warnings_with(ToolCapability.EXTERNAL_API) == []
 
     def test_text_a_store_cannot_hold_is_repaired(self) -> None:
         tool = _tool("lookup", tags=["bad \ud800 tag"], metadata={"skill": "x\udfff"})
@@ -365,7 +393,10 @@ class TestSkillFiles:
             load_skill(file)
 
     @pytest.mark.parametrize(
-        "frontmatter", ["when: 2024-13-45\n", "x: " + "[" * 5_000 + "\n", "x: " + "y" * 70_000]
+        "frontmatter",
+        ["when: 2024-13-45\n", "x: " + "[" * 5_000 + "\n", "x: " + "y" * 70_000],
+        # pytest exports the id, and Windows caps an environment variable at 32K.
+        ids=["bad-date", "deep", "long"],
     )
     def test_odd_frontmatter_is_a_parse_error(self, tmp_path: Path, frontmatter: str) -> None:
         file = _skill(tmp_path, "odd", frontmatter.rstrip("\n") + "\n")

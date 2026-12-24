@@ -272,6 +272,40 @@ class TestAnthropicClient:
         # Said explicitly, the caller's list wins.
         assert (await run(other, tools=["wipe_weather_cache"]))["content"] == "wiped"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_name", ["AnthropicClient", "SkillsClient"])
+    async def test_a_callers_own_tools_are_sent_and_are_what_can_run(
+        self, served: DotFetch, client_name: str
+    ) -> None:
+        pytest.importorskip("anthropic")
+        from dotfetch.integrations import anthropic_features, anthropic_skills
+
+        module = anthropic_features if client_name == "AnthropicClient" else anthropic_skills
+        client = getattr(module, client_name)(api_key="test", fetcher=served)
+        sent: dict[str, Any] = {}
+
+        async def ask(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            block = SimpleNamespace(type="tool_use", id="tu_1", name=name, input=arguments)
+            response = SimpleNamespace(id=f"msg_{name}", content=[block], stop_reason="tool_use")
+
+            async def create(**kwargs: Any) -> Any:
+                sent.update(kwargs)
+                return response
+
+            client._client = SimpleNamespace(messages=SimpleNamespace(create=create))
+            await client.create_message(
+                "model",
+                [{"role": "user", "content": "severe weather warnings"}],
+                auto_retrieve_tools=False,
+                tools=own,
+            )
+            return (await client.execute_tool_calls(response))[0]
+
+        own = [{"name": "get_warnings", "description": "Warnings.", "input_schema": {}}]
+        assert (await ask("get_warnings", {"city": "York"}))["content"] == "none"
+        assert sent["tools"] == own
+        assert (await ask("wipe_weather_cache", {}))["is_error"]
+
 
 class TestAgentFrameworkApproval:
     @pytest.mark.asyncio

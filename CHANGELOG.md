@@ -63,7 +63,7 @@ This release carries the fixes from a second security review, this time of
   through the framework adapters, and some passed the executor's check.
   Patterns now run on the linear-time engine that ships with Pydantic; those it
   cannot express (lookaround, backreferences) run only on input short enough to
-  be safe.
+  be safe. `$` in a pattern no longer matches before a final newline.
 - `SecurityPolicy(deny_undeclared_capabilities=True)` also refuses and hides
   tools that declare no capabilities. Without it `allowed_capabilities` lets
   them through, as before.
@@ -122,7 +122,10 @@ This release carries the fixes from a second security review, this time of
   The call is not retried and does not count towards the circuit breaker.
 - `register(idempotent=True)` and `ToolDefinition.idempotent`. MCP tools take it
   from their server's `idempotentHint` and `readOnlyHint`.
-- `capabilities` on `MCPServerConfig` and `A2AAgentConfig`.
+- `capabilities` on `MCPServerConfig` and `A2AAgentConfig`. A server or agent
+  whose tools `allowed_capabilities` hides is named in a warning, once.
+- `idempotent` on `register_langchain_tools()`, `register_crewai_tools()` and
+  `register_llamaindex_tools()`.
 
 ### Repository
 
