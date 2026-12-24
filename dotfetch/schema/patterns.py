@@ -79,8 +79,10 @@ _GROUPS = frozenset(
 _PROBE_CHARACTERS = "aZ0 \n\t-_./@:,;=+#\"'\\é\x00"
 
 #: Spellings that mean one thing to ``re`` and another to Rust: set operations
-#: and nested classes inside ``[...]``, and ``\\<``/``\\>`` (word boundaries).
-_AMBIGUOUS_SYNTAX = re.compile(r"&&|--|~~|\[[^\]]*\[")
+#: and nested classes inside ``[...]``, a class that opens with a literal ``]``,
+#: and ``\\<``/``\\>`` (word boundaries). Matched with every escape replaced by
+#: a plain character.
+_AMBIGUOUS_SYNTAX = re.compile(r"&&|--|~~|\[[^\]]*\[|\[\^?\]")
 
 
 class UnsafePatternError(re.error):
@@ -116,7 +118,7 @@ class SchemaPattern:
 
 def _linear_matcher(pattern: str) -> Any:
     """``pattern`` on the non-backtracking engine, or ``None`` if it cannot run there."""
-    unescaped = re.sub(r"\\.", "", pattern, flags=re.DOTALL)
+    unescaped = re.sub(r"\\.", "x", pattern, flags=re.DOTALL)
     if _AMBIGUOUS_SYNTAX.search(unescaped) or re.search(r"(?<!\\)(?:\\\\)*\\[<>]", pattern):
         return None
     # ``\\Z`` is ``\\z`` in every engine but Python's.

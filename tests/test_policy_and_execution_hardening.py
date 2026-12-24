@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import warnings
 from types import SimpleNamespace
 from typing import Any
 
@@ -414,6 +415,22 @@ class TestPatternAnalysis:
             assert compiled.linear, pattern
             for value in values:
                 assert compiled.search(value) == bool(re.search(pattern, value)), (pattern, value)
+
+    @pytest.mark.parametrize(
+        ("pattern", "value"),
+        [("^[][:alpha:]]+$", "b"), ("^[]-|]$", "^"), ("^[^][:alpha:]]$", "b"), ("^[a&&b]$", "&")],
+    )
+    def test_a_class_the_engines_read_differently_runs_on_re(
+        self, pattern: str, value: str
+    ) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)  # ``re`` finds them odd as well
+            compiled = compile_schema_pattern(pattern)
+            assert compiled.search(value) == bool(re.search(pattern, value))
+        assert not compiled.linear
+        # An escape at the start of a class is no reason to give up the fast engine.
+        assert compile_schema_pattern(r"^[\]a]+$").linear
+        assert compile_schema_pattern(r"^[\w]+$").linear
 
     def test_dollar_means_the_end_as_it_does_in_json_schema(self) -> None:
         """The one everyday difference, and the stricter reading of the two."""
