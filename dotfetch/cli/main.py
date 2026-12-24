@@ -18,6 +18,7 @@ import importlib
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from dotfetch import DotFetch
 from dotfetch.schema.query import ConversationContext, ToolQuery
@@ -278,6 +279,14 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="TOOL",
         help="Tool listed directly in hybrid mode (name or namespace.name; repeatable).",
     )
+    serve_parser.add_argument(
+        "--allow",
+        action="append",
+        default=None,
+        metavar="TOOL",
+        help="The only tools clients may find or run, in any mode (name, namespace.name or a "
+        "pattern such as 'weather.*'; repeatable). Default: every registered tool.",
+    )
     serve_parser.add_argument("--name", default="dotfetch", help="MCP server name.")
     serve_parser.add_argument("--host", default="127.0.0.1", help="Bind host for http/sse.")
     serve_parser.add_argument("--port", type=int, default=8000, help="Bind port for http/sse.")
@@ -285,6 +294,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--path",
         default=None,
         help="Endpoint path for http/sse (default: /mcp for http, /sse for sse).",
+    )
+    serve_parser.add_argument(
+        "--auth-token-file",
+        default=None,
+        metavar="PATH",
+        help="File holding a bearer token that http/sse clients must send.",
     )
     serve_parser.add_argument(
         "--allowed-host",
@@ -510,6 +525,21 @@ async def _run_serve_mcp(fetcher: DotFetch, args: argparse.Namespace) -> int:
         )
         return 2
     transport = "streamable_http" if args.transport == "http" else args.transport
+    transport_options: dict[str, Any] = {}
+    if args.auth_token_file is not None:
+        # A file, not a flag or a variable: arguments show up in process listings.
+        try:
+            token = Path(args.auth_token_file).expanduser().read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"error: cannot read --auth-token-file: {exc}", file=sys.stderr)
+            return 2
+        if not token:
+            print("error: --auth-token-file is empty", file=sys.stderr)
+            return 2
+        if transport == "stdio":
+            print("error: --auth-token-file needs --transport http or sse", file=sys.stderr)
+            return 2
+        transport_options["auth_token"] = token
     if transport != "stdio":
         # Each transport has its own default endpoint, and ``--path`` now
         # reaches SSE too, so advertise what the server will actually serve
@@ -524,7 +554,6 @@ async def _run_serve_mcp(fetcher: DotFetch, args: argparse.Namespace) -> int:
             f"http://{args.host}:{args.port}{endpoint}",
             file=sys.stderr,
         )
-    transport_options: dict[str, list[str]] = {}
     if transport != "stdio":
         if args.allowed_host:
             transport_options["allowed_hosts"] = args.allowed_host
@@ -539,6 +568,7 @@ async def _run_serve_mcp(fetcher: DotFetch, args: argparse.Namespace) -> int:
             port=args.port,
             path=args.path,
             expose=args.expose,
+            allow=args.allow,
             **transport_options,
         )
     except KeyboardInterrupt:

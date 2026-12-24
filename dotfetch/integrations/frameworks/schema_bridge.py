@@ -81,7 +81,7 @@ def pydantic_model_from_schema(name: str, schema: dict[str, Any]) -> Any:
     key: tuple[str, str] | None
     try:
         key = (name, json.dumps(schema, sort_keys=True, default=str))
-    except (TypeError, ValueError):  # not serializable — build it uncached
+    except (TypeError, ValueError, RecursionError):  # not serializable — build it uncached
         key = None
     if key is not None:
         cached = _MODEL_CACHE.get(key)
@@ -939,6 +939,8 @@ def _pattern_key_validator(
         # dict rather than mutating the caller's.
         rebuilt: dict[Any, Any] = {}
         for key, item in value.items():
+            if any(len(str(key)) > matcher.limit for matcher, _ in compiled):
+                raise ValueError("key is too long to check against patternProperties")
             matching = [
                 adapter
                 for matcher, adapter in compiled

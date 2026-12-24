@@ -12,12 +12,14 @@ import logging
 import os
 from typing import Any
 
+from dotfetch.adapters.embedders.base import EmbeddingAdapter
+from dotfetch.schema.base import redact_url
 from dotfetch.schema.config import EmbedderConfig
 
 logger = logging.getLogger(__name__)
 
 
-class BaseOpenAIEmbedder:
+class BaseOpenAIEmbedder(EmbeddingAdapter):
     """
     Base class for OpenAI and Azure OpenAI embedders.
     Contains shared functionality for embedding text and batches.
@@ -225,7 +227,7 @@ class OpenAIEmbedder(BaseOpenAIEmbedder):
         if base_url:
             logger.info(
                 f"Initialized OpenAIEmbedder with model={self._model}, "
-                f"dimension={self._dimension}, base_url={base_url}"
+                f"dimension={self._dimension}, base_url={redact_url(base_url)}"
             )
         else:
             logger.info(
@@ -246,7 +248,7 @@ class OpenAIEmbedder(BaseOpenAIEmbedder):
         # the endpoint is part of the identity, or switching endpoints
         # would skip re-embedding and corrupt retrieval.
         if self._api_base:
-            return f"{base}@{self._api_base}"
+            return f"{base}@{redact_url(self._api_base)}"
         return base
 
 
@@ -311,7 +313,7 @@ class AzureOpenAIEmbedder(BaseOpenAIEmbedder):
 
         logger.info(
             f"Initialized AzureOpenAIEmbedder with model={self._model}, "
-            f"dimension={self._dimension}, endpoint={api_base}"
+            f"dimension={self._dimension}, endpoint={redact_url(api_base)}"
         )
 
     def get_embedder_id(self) -> str:
@@ -323,4 +325,4 @@ class AzureOpenAIEmbedder(BaseOpenAIEmbedder):
         """
         # Endpoint included for the same reason as OpenAIEmbedder: the same
         # deployment name on different Azure resources is a different model.
-        return f"azure:{self._model}:{self._dimension}@{self._api_base}"
+        return f"azure:{self._model}:{self._dimension}@{redact_url(self._api_base)}"

@@ -602,19 +602,19 @@ class TestRateLimitStats:
                     max_concurrent=1000,
                 )
             )
-            now = time.time()
+            now = time.monotonic()
             for _ in range(3):
                 await limiter.acquire("tool", "ns")
             assert limiter.get_stats("tool", "ns")["calls_last_hour"] == 3, strategy
 
             # two hours later, with no further calls
-            with patch("time.time", return_value=now + 7200):
+            with patch("time.monotonic", return_value=now + 7200):
                 idle = limiter.get_stats("tool", "ns")
             assert idle["calls_last_hour"] == 0, strategy
             assert idle["calls_last_minute"] == 0, strategy
 
             # ...and a window that has only partly elapsed counts what remains
-            with patch("time.time", return_value=now + 120):
+            with patch("time.monotonic", return_value=now + 120):
                 partly = limiter.get_stats("tool", "ns")
             assert partly["calls_last_hour"] == 3, strategy
             assert partly["calls_last_minute"] == 0, strategy

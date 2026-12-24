@@ -12,8 +12,8 @@ the bridge wrapper turned the failure into AF's opaque
 
 The fixes exercised here:
 
-- ``RateLimiter`` keeps one ``asyncio.Lock`` per running loop
-  (:meth:`RateLimiter._lock_for_running_loop`).
+- ``RateLimiter`` guards its counters with a ``threading.Lock``, which belongs
+  to no loop.
 - ``ExecutionEngine._execute_with_timeout`` dispatches sync handlers via
   ``asyncio.to_thread`` instead of ``asyncio.get_event_loop().run_in_executor``,
   removing the deprecated cross-loop API call.
@@ -122,58 +122,37 @@ def test_async_handler_executes_on_worker_loop():
 
 
 # ---------------------------------------------------------------------------
-# RateLimiter: same instance acquired/released on two distinct loops in
-# sequence. With the per-loop lock fix, both succeed.
+# RateLimiter: one instance used from two distinct loops, at once and in
+# sequence.
 # ---------------------------------------------------------------------------
 
 
-def test_rate_limiter_lock_is_bound_to_running_loop_under_contention():
-    """Verify per-loop lock isolation under genuine contention.
-
-    ``asyncio.Lock`` only binds to the current loop when contention forces
-    a waiter through ``_get_loop()`` (the uncontended fast path skips it
-    entirely). We reproduce that here by holding the lock across an
-    ``await`` while a second task waits on it. With the old single eager
-    ``asyncio.Lock``, loop B then trips
-    ``RuntimeError: ... is bound to a different event loop`` on its first
-    contended acquire. The per-loop fix gives each loop its own lock.
-    """
-    g = _build_fetcher_no_loop()
-    rate_limiter = g._rate_limiter
+def test_rate_limiter_is_shared_by_two_loops_at_once():
+    """Contended acquires from two loops neither raise nor lose a count."""
+    rate_limiter = _build_fetcher_no_loop()._rate_limiter
     assert rate_limiter is not None, "rate limiter should be enabled by default"
+    failures: list[BaseException] = []
 
-    async def _force_contention() -> str:
-        lock = rate_limiter._lock_for_running_loop()
+    async def _use() -> None:
+        for _ in range(20):
+            await rate_limiter.acquire("constant_tool")
+            await rate_limiter.release("constant_tool")
 
-        await lock.acquire()
-        # Spawn a waiter that must traverse the slow path
-        # (``_get_loop().create_future()``) and bind the lock to *this*
-        # loop. Without this overlap, the integrator's bug is masked.
-        async def _waiter() -> None:
-            await lock.acquire()
-            lock.release()
+    def _worker() -> None:
+        try:
+            asyncio.run(_use())
+        except BaseException as exc:  # noqa: BLE001 - reported on the main thread
+            failures.append(exc)
 
-        waiter_task = asyncio.create_task(_waiter())
-        await asyncio.sleep(0.05)  # let waiter actually wait
-        lock.release()
-        await waiter_task
-        return "loop-ok"
-
-    # Loop A: bind the loop A lock under contention. Run in a worker
-    # thread (with its own fresh loop) rather than constructing a loop on
-    # the main thread, because pytest-asyncio's auto-managed policy on
-    # macOS + Python 3.10 + kqueue gets confused if we manipulate the main
-    # thread's event loop directly. The semantics are identical — we just
-    # need *some* distinct loop to bind the lock to.
-    a_result = _run_in_worker_loop(_force_contention)
-    assert a_result == "loop-ok"
-
-    # Loop B in another worker thread — different loop, same RateLimiter
-    # instance. With the old code this raises on the first contended
-    # acquire because the single eager lock is still bound to (the
-    # now-closed) loop A. With the per-loop fix loop B gets its own lock.
-    b_result = _run_in_worker_loop(_force_contention)
-    assert b_result == "loop-ok"
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert failures == []
+    stats = rate_limiter.get_stats("constant_tool")
+    assert stats["calls_last_minute"] == 40
+    assert stats["concurrent"] == 0
 
 
 def test_rate_limiter_full_acquire_release_works_across_loops():

@@ -458,29 +458,19 @@ async def test_a2a_call_is_gated_by_confirmation_before_remote_dispatch():
     once a pending call also skips the rate limiter, a caller could set
     ``require_confirmation=True`` to run A2A calls past both the per-minute
     and concurrency limits (PR #381 review)."""
-    from datetime import datetime, timezone
-
     from dotfetch.core.rate_limiter import RateLimiter
     from dotfetch.core.registry import ToolRegistry
     from dotfetch.schema.config import RateLimitConfig
-    from dotfetch.schema.execution import ExecutionStatus, ToolCall, ToolResult
+    from dotfetch.schema.execution import ToolCall
     from dotfetch.schema.tool import ToolSource
 
     class _StubA2A:
         def __init__(self) -> None:
             self.calls = 0
 
-        async def execute(self, tool, call, _):
+        async def run_task(self, tool, arguments, **_):
             self.calls += 1
-            return ToolResult(
-                tool_name=call.tool_name,
-                status=ExecutionStatus.SUCCESS,
-                result="remote side effect",
-                queued_at=datetime.now(timezone.utc),
-                completed_at=datetime.now(timezone.utc),
-                trace_id="t",
-                span_id="s",
-            )
+            return "remote side effect"
 
     registry = ToolRegistry()
     registry.register_tool(
@@ -1277,16 +1267,16 @@ def test_normalize_uses_items_for_positions_past_the_prefix():
 
 
 async def test_uncompilable_pattern_fails_open_but_warns(engine, caplog):
-    """A pattern Python's ``re`` can't compile is often a valid ECMA-262 one
-    (``\\p{L}``), so rejecting every value would break a tool whose schema is
-    fine everywhere else. Failing open is right, but silently leaves the
+    """A pattern Python can't compile may be a valid ECMA-262 one, so
+    rejecting every value would break a tool whose schema is fine everywhere
+    else. Failing open is right, but silently leaves the
     constraint unenforced — the author needs a signal (PR #381 review)."""
     tool = ToolDefinition(
         name="pat",
         description="Parameter with an ECMA-only pattern",
         parameters_schema={
             "type": "object",
-            "properties": {"s": {"type": "string", "pattern": r"\p{L}+"}},
+            "properties": {"s": {"type": "string", "pattern": r"\cA+"}},
             "required": ["s"],
         },
     )
@@ -3093,9 +3083,9 @@ async def test_a_combinator_with_unevaluable_branches_is_not_enforced(engine):
 async def test_a_constraint_that_does_not_bind_cannot_forbid(engine):
     """Evaluability has to mean the constraint *binds*, not that the keyword is
     spelled correctly. Two of the implemented keywords decline to act on some
-    values, both fail-open by design: `pattern` skips a regex Python's `re`
-    cannot compile — a legal ECMA-262 one such as ``\\p{L}`` would otherwise
-    fail every call — and `format` is enforced only for the string formats
+    values, both fail-open by design: `pattern` skips a regex Python cannot
+    compile — a legal ECMA-262 one such as ``\\cA`` would otherwise fail every
+    call — and `format` is enforced only for the string formats
     dotfetch reconstructs, `format` being an annotation by default in JSON
     Schema.
 
@@ -3105,7 +3095,7 @@ async def test_a_constraint_that_does_not_bind_cannot_forbid(engine):
     the unevaluable `oneOf` branch, and the general form of it."""
     from dotfetch.core.executor import _fully_evaluable
 
-    ecma_only = r"\p{L}"
+    ecma_only = r"\cA"
 
     def tool_with(prop: dict) -> ToolDefinition:
         return ToolDefinition(
@@ -3168,11 +3158,9 @@ async def test_a_constraint_that_does_not_bind_cannot_forbid(engine):
 
 @pytest.mark.asyncio
 async def test_a2a_execution_is_recorded_exactly_once() -> None:
-    """The A2A branch returns the adapter's result; the engine records it, the adapter does not."""
-    from datetime import datetime, timezone
-
+    """The A2A branch goes through the engine's own path, which records the call once."""
     from dotfetch.core.registry import ToolRegistry
-    from dotfetch.schema.execution import ExecutionStatus, ToolCall, ToolResult
+    from dotfetch.schema.execution import ToolCall, ToolResult
     from dotfetch.schema.tool import ToolSource
 
     class CountingTelemetry:
@@ -3181,18 +3169,12 @@ async def test_a2a_execution_is_recorded_exactly_once() -> None:
         async def record_execution(self, call: ToolCall, result: ToolResult) -> None:
             CountingTelemetry.records += 1
 
+        async def record_health_change(self, *_: object) -> None:
+            pass
+
     class StubA2A:
-        async def execute(self, tool: ToolDefinition, call: ToolCall, _: object) -> ToolResult:
-            now = datetime.now(timezone.utc)
-            return ToolResult(
-                tool_name=call.tool_name,
-                status=ExecutionStatus.SUCCESS,
-                result="remote",
-                queued_at=now,
-                completed_at=now,
-                trace_id="t",
-                span_id="s",
-            )
+        async def run_task(self, tool: ToolDefinition, arguments: dict, **_: object) -> str:
+            return "remote"
 
     registry = ToolRegistry()
     registry.register_tool(
@@ -3325,5 +3307,5 @@ async def test_retried_and_timed_out_calls_report_attempts_and_timestamps() -> N
     )
     assert timed_out.status is ExecutionStatus.TIMEOUT
     assert timed_out.error_type == "TimeoutError"
-    assert timed_out.attempt_number == 2  # every attempt was spent
+    assert timed_out.attempt_number == 1  # not repeated: it may have taken effect
     assert timed_out.completed_at >= timed_out.queued_at

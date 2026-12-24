@@ -49,7 +49,11 @@ from pydantic import ValidationError
 
 from dotfetch._deprecation import RenamedValue
 from dotfetch.integrations.frameworks.errors import MissingRequiredToolError
-from dotfetch.schema.base import RECONSTRUCTED_STRING_FORMATS, schema_declares_null
+from dotfetch.schema.base import (
+    RECONSTRUCTED_STRING_FORMATS,
+    compile_schema_pattern,
+    schema_declares_null,
+)
 from dotfetch.schema.execution import ExecutionStatus, ToolCall
 from dotfetch.schema.query import ConversationContext, ToolQuery
 
@@ -415,13 +419,18 @@ class ToolSpec:
         taken = set(properties)
         pairs: list[tuple[str, str]] = []
         for name in properties:
-            if name.isidentifier() and not name.startswith("_") and not keyword.iskeyword(name):
+            if name.isidentifier() and not name.startswith("_") and not _is_reserved(name):
                 pairs.append((name, name))
                 continue
             alias = _identifier_alias(name, taken)
             taken.add(alias)
             pairs.append((alias, name))
         return pairs
+
+
+def _is_reserved(name: str) -> bool:
+    """A keyword, or the one name Pydantic takes as a model's configuration."""
+    return keyword.iskeyword(name) or name == "model_config"
 
 
 def _identifier_alias(name: str, taken: set[str]) -> str:
@@ -439,7 +448,7 @@ def _identifier_alias(name: str, taken: set[str]) -> str:
     alias = "".join(ch if ("_" + ch).isidentifier() else "_" for ch in name).lstrip("_")
     if not alias.isidentifier():
         alias = f"p_{alias}"
-    if keyword.iskeyword(alias):
+    if _is_reserved(alias):
         alias = f"{alias}_"
     candidate, n = alias, 2
     while candidate in taken:
@@ -656,16 +665,19 @@ def _pattern_subschemas(patterns: dict[str, Any], key: str) -> list[Any]:
     it into a string, the rest pass it through untouched. So order does not
     matter and no schema can undo another's work.
 
-    ``re.search`` and the fail-open on an uncompilable pattern both mirror the
-    executor's ``_check_pattern_properties``, so the two cannot disagree about
-    which keys a pattern covers.
+    The guarded compiler and the fail-open on a pattern it refuses are the
+    executor's own (``_check_pattern_properties``), so the two cannot disagree
+    about which keys a pattern covers. This runs before every admission check,
+    so an unguarded match here let one argument stall the event loop. A key
+    past the pattern's limit is left alone; the executor refuses it.
     """
     matched: list[Any] = []
     for regex, subschema in patterns.items():
         if not isinstance(regex, str):
             continue
         try:
-            if re.search(regex, key):
+            pattern = compile_schema_pattern(regex)
+            if len(key) <= pattern.limit and pattern.search(key):
                 matched.append(subschema)
         except re.error:
             continue
@@ -1053,6 +1065,36 @@ def _with_native_names(fetcher: DotFetch, specs: list[ToolSpec]) -> list[ToolSpe
         native = names.get(f"{spec._namespace}.{spec.name}", spec.name)
         named.append(replace(spec, _native_name=native) if native != spec.native_name else spec)
     return named
+
+
+def convert_selection(
+    specs: Sequence[ToolSpec], convert: Callable[[ToolSpec], Any]
+) -> list[Any]:
+    """``convert`` each spec, leaving out an imported tool the framework refuses.
+
+    Some frameworks check a tool's schema when the tool is built, and the
+    schema of an MCP tool is whatever its server sent: one bad one must not
+    cost the turn every other tool. A tool defined locally still raises, where
+    its author will see it.
+    """
+    from dotfetch.schema.tool import ToolSource
+
+    converted: list[Any] = []
+    for spec in specs:
+        try:
+            converted.append(convert(spec))
+        except ImportError:  # the framework itself is missing
+            raise
+        except Exception as exc:
+            source = spec.tool.source if spec.tool is not None else None
+            if source not in (ToolSource.MCP_SERVER, ToolSource.A2A_AGENT):
+                raise
+            logger.warning(
+                "Leaving out imported tool %r, which this framework cannot represent: %s",
+                spec.qualified_name,
+                exc,
+            )
+    return converted
 
 
 def _bare_qualified_name(tool: ToolDefinition) -> str:
@@ -1530,4 +1572,4 @@ class BaseFrameworkAdapter:
                 limit, score_threshold, namespaces, required, always_include
             ),
         )
-        return [self.convert(s) for s in specs]
+        return convert_selection(specs, self.convert)

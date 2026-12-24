@@ -19,13 +19,19 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from dotfetch import DotFetch
 from dotfetch.schema.query import ConversationContext, ToolQuery
+from dotfetch.schema.tool import ToolDefinition
 
 logger = logging.getLogger(__name__)
+
+#: Responses whose offered tools are remembered, per client; the oldest go first.
+_MAX_REMEMBERED_RESPONSES = 256
 
 
 async def _record_provider_usage(fetcher: Any, response: Any, model: str) -> None:
@@ -76,6 +82,9 @@ class _AnthropicDotFetchClient:
             raise ValueError("API key required. Set ANTHROPIC_API_KEY or pass api_key parameter.")
         self._fetcher = fetcher
         self._client = AsyncAnthropic(api_key=self._api_key, default_headers=default_headers)
+        # What each response's request offered, by response id, so that
+        # execute_tool_calls runs nothing else.
+        self._offered: OrderedDict[str, list[Any]] = OrderedDict()
 
     @staticmethod
     def _last_user_query(messages: list[dict[str, Any]]) -> str | None:
@@ -85,8 +94,8 @@ class _AnthropicDotFetchClient:
                 return msg["content"]
         return None
 
-    async def _retrieve_tools(self, query: str, limit: int) -> list[dict[str, Any]]:
-        """Top-``limit`` tools for ``query`` as Anthropic tool schemas."""
+    async def _retrieve_tools(self, query: str, limit: int) -> list[ToolDefinition]:
+        """Top-``limit`` tools for ``query``."""
         assert self._fetcher is not None
         result = await self._fetcher.retrieve(
             ToolQuery(
@@ -97,15 +106,37 @@ class _AnthropicDotFetchClient:
                 score_threshold=0.0,
             )
         )
-        return [t.tool.to_dialect("anthropic") for t in result.tools]
+        return [t.tool for t in result.tools]
 
-    async def _create(self, model: str, **request_kwargs: Any) -> Any:
-        """``messages.create`` plus best-effort token-usage accounting."""
+    async def _create(
+        self, model: str, tools: list[ToolDefinition] | None, **request_kwargs: Any
+    ) -> Any:
+        """``messages.create`` plus best-effort token-usage accounting.
+
+        ``tools`` are the fetcher's; a caller's own arrive in ``request_kwargs``.
+        """
+        # Only include `tools` when the list is non-empty: an empty list is
+        # treated by the Anthropic API like tool_choice="none" — it still
+        # appends the tool-use system prompt and consumes tokens.
+        # Source: https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview
+        if tools:
+            request_kwargs["tools"] = [tool.to_dialect("anthropic") for tool in tools]
         response = await self._client.messages.create(model=model, **request_kwargs)
+        response_id = getattr(response, "id", None)
+        if isinstance(response_id, str):
+            self._offered[response_id] = list(tools or request_kwargs.get("tools") or [])
+            if len(self._offered) > _MAX_REMEMBERED_RESPONSES:
+                self._offered.popitem(last=False)
         await _record_provider_usage(self._fetcher, response, model)
         return response
 
-    async def execute_tool_calls(self, response: Any) -> list[dict[str, Any]]:
+    async def execute_tool_calls(
+        self,
+        response: Any,
+        *,
+        tools: Sequence[Any] | None = None,
+        namespaces: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Execute the tool calls in an Anthropic response.
 
@@ -116,6 +147,11 @@ class _AnthropicDotFetchClient:
 
         Args:
             response: Anthropic message response
+            tools: The tools the model was offered; a call naming any other
+                is refused. Defaults to what :meth:`create_message` sent for
+                this response. A response this client did not create (or a
+                streamed one) is not known to it, so pass ``tools`` for those.
+            namespaces: Namespaces the calls may resolve in
 
         Returns:
             List of ``tool_result`` blocks in Anthropic format
@@ -123,7 +159,13 @@ class _AnthropicDotFetchClient:
         if not self._fetcher:
             raise ValueError("DotFetch instance required for tool execution")
 
-        return await self._fetcher.execute_tool_calls(response, dialect="anthropic")
+        if tools is None:
+            response_id = getattr(response, "id", None)
+            if isinstance(response_id, str):
+                tools = self._offered.get(response_id)
+        return await self._fetcher.execute_tool_calls(
+            response, dialect="anthropic", tools=tools, namespaces=namespaces
+        )
 
 
 @dataclass
@@ -267,14 +309,7 @@ class AnthropicClient(_AnthropicDotFetchClient):
                 }
             }
 
-        # Only include `tools` when the list is non-empty: an empty list is
-        # treated by the Anthropic API like tool_choice="none" — it still
-        # appends the tool-use system prompt and consumes tokens.
-        # Source: https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview
-        if tools:
-            kwargs["tools"] = tools
-
-        return await self._create(model, messages=messages, max_tokens=max_tokens, **kwargs)
+        return await self._create(model, tools, messages=messages, max_tokens=max_tokens, **kwargs)
 
     def extract_thinking(
         self,

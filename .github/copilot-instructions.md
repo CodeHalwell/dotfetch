@@ -22,7 +22,7 @@ dotfetch/
 │   ├── vector_stores/    # Qdrant, Chroma, In-Memory, etc.
 │   ├── embedders/        # OpenAI, SentenceTransformers, etc.
 │   ├── rerankers/        # Cohere, CrossEncoder, etc.
-│   └── executors/        # Direct, Sandbox, MCP, HTTP, A2A
+│   └── executors/        # MCP and A2A clients (Python tools run in-process)
 ├── providers/            # Tool import from various sources
 ├── servers/              # MCP and A2A server implementations
 ├── integrations/         # LangChain, LlamaIndex, CrewAI, Google ADK

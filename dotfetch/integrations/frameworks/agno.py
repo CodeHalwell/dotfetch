@@ -56,6 +56,7 @@ from dotfetch.integrations.frameworks.base import (
     _run_coroutine_sync,
     _with_native_names,
     check_query_bounds,
+    convert_selection,
 )
 from dotfetch.integrations.frameworks.errors import MissingRequiredToolError
 from dotfetch.integrations.frameworks.native import (
@@ -347,7 +348,7 @@ class _RunSelector:
                     namespaces=kwargs.get("namespaces"),
                 ),
             )
-        return [adapter._convert(spec) for spec in specs]
+        return convert_selection(specs, adapter._convert)
 
 
 def _has_async_db(agent: Any) -> bool:
@@ -483,7 +484,7 @@ class AgnoAdapter(BaseFrameworkAdapter):
             tools_already_used=tools_already_used,
             **self._selection_kwargs(limit, score_threshold, namespaces, required, always_include),
         )
-        return [self._convert(spec, error_mode) for spec in specs]
+        return convert_selection(specs, lambda spec: self._convert(spec, error_mode))
 
     def agent(
         self,

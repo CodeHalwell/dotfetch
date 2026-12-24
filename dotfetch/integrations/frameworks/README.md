@@ -229,10 +229,14 @@ configuration. Use `execute_tool_calls(response, timeout_ms=5000, retry_count=0)
 to override the settings for a model turn.
 
 A timeout stops waiting for a synchronous handler but cannot stop its worker
-thread. Retrying may overlap with that still-running call. For tools with side
-effects, choose a retry policy deliberately and set timeouts in the underlying
-I/O client too. Async handlers and returned awaitables receive cancellation
-when they are being awaited.
+thread, so a timed-out call is not repeated unless the tool says that is safe:
+`@fetcher.register(idempotent=True)`. Other failures are retried as configured.
+Set timeouts in the underlying I/O client too. Async handlers and returned
+awaitables receive cancellation when they are being awaited.
+
+Raise `dotfetch.ToolInputError` from a handler when the arguments are at fault:
+the call fails at once, is not retried, and does not count towards the circuit
+breaker.
 
 ## Multi-turn re-selection — autonomous *and* conversational
 
@@ -472,7 +476,7 @@ async def get_balance(account: str) -> str:
 ```
 
 `current_tool_invocation()` is the framework-neutral form. It reaches async and
-thread-dispatched sync handlers, not out-of-process executors (sandbox, MCP,
+thread-dispatched sync handlers, not remote ones (MCP,
 A2A, HTTP).
 
 **Tracing.** When Pydantic AI is instrumented (Logfire or any OpenTelemetry

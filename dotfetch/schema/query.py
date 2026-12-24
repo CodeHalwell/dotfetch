@@ -99,6 +99,9 @@ class ToolQuery(BaseModel):
     a2a_agents: list[str] | None = None
     exclude_deprecated: bool = True
     exclude_unhealthy: bool = True
+    #: Leave out tools that declare no capabilities at all. Set by a security
+    #: policy with ``deny_undeclared_capabilities``.
+    exclude_undeclared_capabilities: bool = False
 
     # Advanced
     # ``None`` means "defer to the fetcher's reranker config": ``retrieve()``

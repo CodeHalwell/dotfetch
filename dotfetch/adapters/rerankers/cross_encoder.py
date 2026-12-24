@@ -14,6 +14,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from dotfetch.adapters.embedders.base import LazyModelMixin
+from dotfetch.utils.model_id import check_model_id
 
 if TYPE_CHECKING:
     from dotfetch.schema.tool import ToolDefinition
@@ -68,7 +69,8 @@ class CrossEncoderReranker(LazyModelMixin):
         Initialize the cross-encoder reranker.
 
         Args:
-            model: Hugging Face model identifier for the cross-encoder
+            model: Hugging Face model identifier for the cross-encoder, or a
+                local path written as one (absolute, or starting with ``./``)
             device: Device to run on ("cpu", "cuda"). Auto-detected if None.
         """
         self._model_name = model
@@ -90,6 +92,7 @@ class CrossEncoderReranker(LazyModelMixin):
         if self._device:
             kwargs["device"] = self._device
 
+        check_model_id(self._model_name)
         self._model = CrossEncoder(self._model_name, **kwargs)
 
     async def rerank(

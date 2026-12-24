@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 
 from dotfetch.adapters.embedders.base import EmbeddingAdapter, LazyModelMixin
+from dotfetch.utils.model_id import check_model_id
 
 
 def _l2_normalize(vector: list[float]) -> list[float]:
@@ -42,6 +43,9 @@ class SentenceTransformersEmbedder(LazyModelMixin, EmbeddingAdapter):
     #: Extra keyword arguments passed to ``SentenceTransformer(...)``.
     _model_kwargs: dict[str, Any] = {}
 
+    #: Other repositories the model's own code comes from (see ``check_model_id``).
+    _companion_repositories: tuple[str, ...] = ()
+
     def __init__(
         self,
         model: str = "all-MiniLM-L6-v2",
@@ -50,7 +54,10 @@ class SentenceTransformersEmbedder(LazyModelMixin, EmbeddingAdapter):
     ) -> None:
         """
         Args:
-            model: Hugging Face model identifier or path
+            model: Hugging Face model identifier, or a path to a local model.
+                Write a path as one -- absolute, or starting with ``./`` --
+                because a bare relative name that exists in the working
+                directory is refused.
             dimension: Output dimension (truncates if smaller than the model's
                 native dimension). None uses the model's full dimension.
             device: Device to run on (e.g. "cpu", "cuda"). Auto-detected if None.
@@ -79,6 +86,7 @@ class SentenceTransformersEmbedder(LazyModelMixin, EmbeddingAdapter):
         if self._device:
             kwargs["device"] = self._device
 
+        check_model_id(self._model_name, companions=self._companion_repositories)
         self._model = SentenceTransformer(self._model_name, **kwargs)
         # ``get_sentence_embedding_dimension`` was renamed to
         # ``get_embedding_dimension`` in newer sentence-transformers releases.

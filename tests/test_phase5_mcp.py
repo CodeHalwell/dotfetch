@@ -74,7 +74,8 @@ class TestMCPClient:
         assert tool_def.source == ToolSource.MCP_SERVER
         assert tool_def.source_uri == f"mcp://{mcp_config.name}"
         assert tool_def.metadata["mcp_server"] == mcp_config.name
-        assert "test_mcp_server" in tool_def.metadata["mcp_command"]
+        # The program, not its arguments: metadata reaches the vector store.
+        assert tool_def.metadata["mcp_command"] == mcp_config.command[0]
 
     @pytest.mark.asyncio
     async def test_list_tools_with_mock(self, mcp_client: MCPClient) -> None:
@@ -287,7 +288,7 @@ class TestDotFetchMCPIntegration:
             await fetcher.serve_mcp(transport="stdio", mode="dynamic")
 
             mock_create_server.assert_called_once_with(
-                fetcher, mode="dynamic", name="dotfetch", expose=None
+                fetcher, mode="dynamic", name="dotfetch", expose=None, allow=None
             )
             mock_server.run_stdio.assert_called_once()
 
@@ -302,7 +303,7 @@ class TestDotFetchMCPIntegration:
                 transport="http", mode="hybrid", expose=["add_numbers"], port=9999, path="/x"
             )
             mock_create_server.assert_called_once_with(
-                fetcher, mode="hybrid", name="dotfetch", expose=["add_numbers"]
+                fetcher, mode="hybrid", name="dotfetch", expose=["add_numbers"], allow=None
             )
             mock_server.run_http.assert_awaited_once_with(host="127.0.0.1", port=9999, path="/x")
 

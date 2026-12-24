@@ -52,6 +52,13 @@ _DESCRIPTION_MIN = 10
 _DESCRIPTION_MAX = 2000
 _CONTENT_MAX = 50000
 _SUMMARY_MAX = 500
+#: Largest ``SKILL.md`` read, and largest frontmatter parsed. The body kept is
+#: ``_CONTENT_MAX`` characters, and frontmatter is a few lines.
+_FILE_MAX_BYTES = 1024 * 1024
+_FRONTMATTER_MAX = 64 * 1024
+#: Tags are embedded with every search text, so a skill gets a bounded number.
+_TAGS_MAX = 50
+_TAG_CHARS_MAX = 100
 
 #: Frontmatter keys consumed into typed fields; anything else lands in
 #: ``Skill.metadata`` so runtime-specific keys (``allowed-tools``,
@@ -99,9 +106,26 @@ def parse_skill_markdown(text: str) -> tuple[dict[str, Any], str]:
         return {}, text
     import yaml  # type: ignore[import-untyped]  # a core dependency, imported lazily
 
+    frontmatter = match.group(1) or ""
+    if len(frontmatter) > _FRONTMATTER_MAX:
+        raise SkillParseError(f"frontmatter is longer than {_FRONTMATTER_MAX} characters")
+
+    class _Loader(yaml.SafeLoader):  # type: ignore[misc]
+        """SafeLoader without aliases.
+
+        A few hundred bytes of aliases to aliases stand for gigabytes once
+        anything walks or prints them, and frontmatter has no use for them.
+        """
+
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            if self.check_event(yaml.AliasEvent):
+                raise yaml.YAMLError("aliases ('*name') are not supported")
+            return super().compose_node(parent, index)
+
     try:
-        data = yaml.safe_load(match.group(1) or "")
-    except yaml.YAMLError as exc:
+        data = yaml.load(frontmatter, Loader=_Loader)  # noqa: S506 - a SafeLoader
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        # ValueError: a date or number of the right shape that is not one.
         raise SkillParseError(f"invalid YAML frontmatter: {exc}") from exc
     if data is None:
         data = {}
@@ -236,7 +260,7 @@ def skill_from_markdown(
             content=content,
             summary=summary_text,
             category=resolved_category,
-            tags=_as_str_list(frontmatter.get("tags")),
+            tags=[tag[:_TAG_CHARS_MAX] for tag in _as_str_list(frontmatter.get("tags"))][:_TAGS_MAX],
             related_tools=related_tools,
             source="skill_md",
             source_uri=source_uri,
@@ -266,8 +290,23 @@ def load_skill(path: str | Path, *, namespace: str = "default") -> Skill:
         file = file / SKILL_FILE_NAME
     if not file.is_file():
         raise FileNotFoundError(f"No {SKILL_FILE_NAME} at {file}")
+    if file.is_symlink():
+        # A skill's text goes to the model, so a link must not make one out of
+        # some other file (a key, say). Linked skill *directories* are fine:
+        # only a SKILL.md is ever read from them.
+        target = file.resolve()
+        if target.name.lower() != SKILL_FILE_NAME.lower() and not target.is_relative_to(
+            file.parent.resolve()
+        ):
+            raise SkillParseError(
+                f"{file} links to a file outside its directory that is not a {SKILL_FILE_NAME}"
+            )
+    with file.open("rb") as handle:
+        raw = handle.read(_FILE_MAX_BYTES + 1)
+    if len(raw) > _FILE_MAX_BYTES:
+        raise SkillParseError(f"{file} is larger than {_FILE_MAX_BYTES} bytes")
     try:
-        text = file.read_text(encoding="utf-8")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         # This boundary documents ``SkillParseError`` for a file it cannot
         # parse, and a file that is not UTF-8 is exactly that. The raw

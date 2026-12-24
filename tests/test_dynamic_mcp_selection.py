@@ -544,10 +544,11 @@ class TestMCPWorkflow:
 
 @pytest.mark.asyncio
 async def test_sync_removes_pseudo_tools_no_server_owns() -> None:
-    """A row under the pre-digest name, or for a server since removed, goes on the next sync."""
+    """With ``prune_on_sync``, rows this fetcher never wrote go on the next sync."""
     from dotfetch.adapters.embedders.simple import SimpleEmbedder
     from dotfetch.adapters.vector_stores.memory import InMemoryVectorStore
     from dotfetch.core.mcp_manager import PSEUDO_NAMESPACE
+    from dotfetch.schema.config import DotFetchConfig
     from dotfetch.schema.tool import ToolDefinition
 
     store = InMemoryVectorStore()
@@ -560,7 +561,9 @@ async def test_sync_removes_pseudo_tools_no_server_owns() -> None:
     )
     await store.add_tools([legacy], [await embedder.embed_text(legacy.description)])
 
-    fetcher = DotFetch(vector_store=store, embedder=embedder)
+    fetcher = DotFetch(
+        vector_store=store, embedder=embedder, config=DotFetchConfig(prune_on_sync=True)
+    )
     try:
 
         @fetcher.register(tags=["math"])

@@ -2,6 +2,7 @@
 Tests for the RateLimiter component.
 """
 
+import time
 from unittest.mock import patch
 
 import pytest
@@ -86,7 +87,7 @@ async def test_sliding_window_strategy():
 
     start_time = 1000.0
 
-    with patch("time.time", return_value=start_time):
+    with patch("time.monotonic", return_value=start_time):
         await limiter.acquire("tool1", "ns1")
         await limiter.acquire("tool1", "ns1")
         await limiter.acquire("tool1", "ns1")
@@ -110,7 +111,7 @@ async def test_sliding_window_strategy():
     )
     limiter_hour = RateLimiter(config=config_hour)
 
-    with patch("time.time", return_value=start_time):
+    with patch("time.monotonic", return_value=start_time):
         for _ in range(5):
             await limiter_hour.acquire("tool2", "ns2")
 
@@ -132,7 +133,7 @@ async def test_token_bucket_strategy():
 
     start_time = 1000.0
 
-    with patch("time.time", return_value=start_time):
+    with patch("time.monotonic", return_value=start_time):
         limiter = RateLimiter(config=config)
 
         # We need to manually initialize the token state because burst_size isn't used
@@ -155,12 +156,12 @@ async def test_token_bucket_strategy():
         assert exc_info.value.retry_after == 1.0 # 1s to refill 1 token
 
     # 4. Advance time by 0.5s - not enough for a token
-    with patch("time.time", return_value=start_time + 0.5):
+    with patch("time.monotonic", return_value=start_time + 0.5):
         with pytest.raises(RateLimitExceeded) as exc_info:
             await limiter.acquire("tool1", "ns1")
 
     # 5. Advance time by 1s - should refill exactly 1 token
-    with patch("time.time", return_value=start_time + 1.0):
+    with patch("time.monotonic", return_value=start_time + 1.0):
         await limiter.acquire("tool1", "ns1")
 
         # Next call fails
@@ -168,7 +169,7 @@ async def test_token_bucket_strategy():
             await limiter.acquire("tool1", "ns1")
 
     # 6. Advance time by 10s - should only refill up to burst_size (2)
-    with patch("time.time", return_value=start_time + 11.0):
+    with patch("time.monotonic", return_value=start_time + 11.0):
         await limiter.acquire("tool1", "ns1")
         await limiter.acquire("tool1", "ns1")
 
@@ -185,7 +186,7 @@ async def test_fixed_window_strategy():
 
     start_time = 1000.0
 
-    with patch("time.time", return_value=start_time):
+    with patch("time.monotonic", return_value=start_time):
         limiter = RateLimiter(config=config)
 
         # 1. Consume 1st token
@@ -203,14 +204,14 @@ async def test_fixed_window_strategy():
         assert exc_info.value.retry_after == 60.0
 
     # 4. Advance time by 30s - still in the same window
-    with patch("time.time", return_value=start_time + 30.0):
+    with patch("time.monotonic", return_value=start_time + 30.0):
         with pytest.raises(RateLimitExceeded) as exc_info:
             await limiter.acquire("tool1", "ns1")
 
         assert exc_info.value.retry_after == 30.0
 
     # 5. Advance time by 60s - next window
-    with patch("time.time", return_value=start_time + 60.0):
+    with patch("time.monotonic", return_value=start_time + 60.0):
         # Window resets, can consume 2 calls again
         await limiter.acquire("tool1", "ns1")
         await limiter.acquire("tool1", "ns1")
@@ -233,7 +234,7 @@ async def test_get_stats_and_reset():
 
     start_time = 1000.0
 
-    with patch("time.time", return_value=start_time):
+    with patch("time.monotonic", return_value=start_time):
         limiter = RateLimiter(config=config)
 
         await limiter.acquire("tool1", "ns1")
@@ -273,51 +274,47 @@ async def test_get_stats_and_reset():
         assert global_stats_after["total_concurrent"] == 0
 
 
-async def test_concurrency_cap_holds_when_the_strategy_check_yields():
-    """The cap must hold even if the rate-limit strategy check suspends.
+def test_concurrency_cap_holds_across_threads():
+    """The cap must hold when several threads, each with its own loop, acquire at once.
 
-    ``acquire`` used to check the concurrency counter under the lock, release
-    it to run the strategy check, then re-acquire it to increment. Today's
-    strategy checks contain no real ``await`` and an uncontended
-    ``asyncio.Lock`` takes a non-yielding fast path, so that gap never actually
-    interleaved -- the bug was latent rather than live. It would surface the
-    moment any strategy check suspended (an async store, a clock lookup, an
-    I/O-backed window). This test forces exactly that suspension so the
-    invariant is pinned structurally instead of resting on the checks staying
-    synchronous forever.
+    The strategy check is slowed so that a gap between checking the
+    concurrency counter and incrementing it would be hit.
     """
     import asyncio
+    import threading
 
-    config = RateLimitConfig(
-        enabled=True,
-        max_concurrent=1,
-        max_calls_per_minute=1000,
-        max_calls_per_hour=10000,
-        strategy="sliding_window",
+    limiter = RateLimiter(
+        config=RateLimitConfig(
+            enabled=True,
+            max_concurrent=1,
+            max_calls_per_minute=1000,
+            max_calls_per_hour=10000,
+            strategy="sliding_window",
+        )
     )
-    limiter = RateLimiter(config=config)
-
     original = limiter._sliding_window_check
 
-    async def yielding_check(key: str) -> None:
-        await asyncio.sleep(0)  # a strategy check that actually suspends
-        await original(key)
+    def slow_check(key: str) -> None:
+        time.sleep(0.005)
+        original(key)
 
-    limiter._sliding_window_check = yielding_check  # type: ignore[method-assign]
+    limiter._sliding_window_check = slow_check  # type: ignore[method-assign]
+    admitted: list[int] = []
 
-    admitted = 0
-
-    async def try_acquire() -> None:
-        nonlocal admitted
+    def try_acquire(number: int) -> None:
         try:
-            await limiter.acquire("tool", "ns")
+            asyncio.run(limiter.acquire("tool", "ns"))
         except RateLimitExceeded:
             return
-        admitted += 1
+        admitted.append(number)
 
-    await asyncio.gather(*(try_acquire() for _ in range(20)))
+    threads = [threading.Thread(target=try_acquire, args=(n,)) for n in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
-    assert admitted == 1, f"admitted {admitted} callers against max_concurrent=1"
+    assert len(admitted) == 1, f"admitted {admitted} against max_concurrent=1"
     assert limiter._concurrent[limiter._get_key("tool", "ns")] == 1
 
 

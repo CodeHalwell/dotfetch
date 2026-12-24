@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from dotfetch.adapters.vector_stores.base import VectorStoreAdapter
     from dotfetch.core.mcp_registry import MCPRegistry
     from dotfetch.core.sync_manager import SyncManager
+    from dotfetch.schema.base import MCPTransport
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,8 @@ def _pseudo_tool(server: MCPServerDefinition) -> ToolDefinition:
             "server_namespace": server.namespace,
             "server_tags": server.tags,
             "server_capabilities": server.capabilities,
-            "server_command": server.command,
+            # The program only: arguments are a place credentials are put.
+            "server_command": server.command[:1],
         },
     )
 
@@ -155,8 +157,23 @@ class MCPManager:
         embedder: EmbeddingAdapter,
         registry: MCPRegistry,
         sync_manager: SyncManager,
+        *,
+        prune_unowned: bool = False,
     ) -> None:
+        """
+        Args:
+            vector_store: Store the servers are indexed in.
+            embedder: Embedder for their searchable text.
+            registry: The registered servers.
+            sync_manager: Change detection, shared with the tools.
+            prune_unowned: Also delete the entries of servers this instance
+                never registered. Off by default: another instance may share
+                the store.
+        """
         self._vector_store = vector_store
+        self._prune_unowned = prune_unowned
+        # Rows this instance wrote, so that it can remove its own.
+        self._written: set[str] = set()
         self._embedder = embedder
         self._registry = registry
         self._sync_manager = sync_manager
@@ -190,7 +207,7 @@ class MCPManager:
         capabilities: list[str] | None = None,
         url: str | None = None,
         headers: dict[str, str] | None = None,
-        transport: str | None = None,
+        transport: MCPTransport | None = None,
     ) -> None:
         """Register an MCP server for dynamic semantic selection.
 
@@ -210,7 +227,7 @@ class MCPManager:
             capabilities=capabilities or [],
             url=url,
             headers=headers or {},
-            transport=transport,  # type: ignore[arg-type]
+            transport=transport,
         )
 
         # A re-registration may point somewhere else now; a client cached from
@@ -243,7 +260,7 @@ class MCPManager:
         # Pending entries this sync answers for; a registration landing while
         # the awaits below run is not in the snapshot and survives the drain.
         pending_snapshot = self._registry.get_pending()
-        if not all_servers:
+        if not all_servers and not self._written:
             return 0
 
         pseudo_tools = [_pseudo_tool(server) for server in all_servers]
@@ -271,20 +288,24 @@ class MCPManager:
         else:
             logger.debug(f"All {len(all_servers)} MCP servers up-to-date, skipping sync")
         # After the upsert, so a renamed server is never briefly absent.
-        await self._prune_pseudo_tools({tool.name for tool in pseudo_tools})
+        wanted = {tool.name for tool in pseudo_tools}
+        await self._prune_pseudo_tools(wanted)
+        self._written = wanted
         return total_synced
 
     async def _prune_pseudo_tools(self, wanted: set[str]) -> int:
-        """Delete pseudo-tool rows that no registered server owns.
+        """Delete the rows of servers that are no longer registered.
 
-        Sync only ever upserts, so a persistent store kept the row of a
-        server removed from the registry, and after the digest-based rename
-        it kept every row under the old name beside the new one. The router
-        fetches a bounded candidate window, so such duplicates could crowd
-        other servers out. As with ``DotFetch.prune_stale_tools``, a store
-        shared between instances is pruned to *this* fetcher's servers; a
-        fetcher with no servers never gets here.
+        Only those this instance wrote, unless ``prune_unowned`` is set
+        (``DotFetchConfig.prune_on_sync``): on a store shared between
+        instances, the others are another fetcher's servers. Rows left by an
+        earlier run of this program need the flag too.
         """
+        if not self._prune_unowned:
+            own = self._written - wanted
+            for name in own:
+                await self._vector_store.delete(name, PSEUDO_NAMESPACE)
+            return len(own)
         stored: list[ToolDefinition] = []
         offset = 0
         while True:

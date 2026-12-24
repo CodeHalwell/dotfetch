@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from dotfetch import DotFetch
 from dotfetch.integrations.anthropic_features import _AnthropicDotFetchClient
+from dotfetch.schema.tool import ToolDefinition
 
 logger = logging.getLogger(__name__)
 
@@ -238,13 +239,13 @@ class SkillsClient(_AnthropicDotFetchClient):
             query = self._last_user_query(messages)
 
         # Retrieve tools if enabled and fetcher available
-        tools: list[dict[str, Any]] = []
+        tools: list[ToolDefinition] = []
         if self._fetcher:
             # If skills define specific tools, get those
             if skill_tool_names:
                 all_tools = await self._fetcher.list_tools()
                 tools = [
-                    tool_def.to_dialect("anthropic")
+                    tool_def
                     for tool_def in all_tools
                     if tool_def.name in skill_tool_names
                 ]
@@ -254,10 +255,7 @@ class SkillsClient(_AnthropicDotFetchClient):
         if final_system:
             kwargs["system"] = final_system
 
-        if tools:
-            kwargs["tools"] = tools
-
-        return await self._create(model, messages=messages, max_tokens=max_tokens, **kwargs)
+        return await self._create(model, tools, messages=messages, max_tokens=max_tokens, **kwargs)
 
     def register_skill_from_fetcher_tools(
         self,

@@ -36,6 +36,7 @@ requires the package.
 
 from __future__ import annotations
 
+import fnmatch
 import logging
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -137,6 +138,22 @@ def _build_middleware_classes() -> tuple[type, type]:
             )
             return None
 
+    def _policy_name(policy: Any, function: Any, native_name: str) -> str:
+        """The name to judge a call by: the tool's own, not the alias AF knows it by.
+
+        The bridge renames a tool that shares its name with one in another
+        namespace (``bank__transfer_funds_b2fd952f``), and ``transfer_*`` does
+        not match that. A pattern written for the alias is still honoured.
+        """
+        patterns = getattr(policy, "require_confirmation", None) or ()
+        if any(fnmatch.fnmatch(native_name, pattern) for pattern in patterns):
+            return native_name
+        for candidate in (getattr(function, "func", None), function):
+            own_name = getattr(candidate, "_dotfetch_tool_name", None)
+            if isinstance(own_name, str):
+                return own_name
+        return native_name
+
     class DotFetchApprovalMiddlewareImpl(function_middleware):  # type: ignore[misc,valid-type]
         """AF function middleware that enforces dotfetch's SecurityPolicy.
 
@@ -152,6 +169,7 @@ def _build_middleware_classes() -> tuple[type, type]:
             """Run the SecurityPolicy gate, then delegate to ``call_next``."""
             function = context.function
             name = getattr(function, "name", getattr(function, "__name__", "?"))
+            policy_name = _policy_name(self._policy, function, name)
             args = context.arguments or {}
             metadata = getattr(context, "metadata", None) or {}
             # AF replays an approved/rejected call with the human's response in
@@ -188,10 +206,10 @@ def _build_middleware_classes() -> tuple[type, type]:
                 # below, matching their pre-keyword behaviour).
                 if accepts_confirmation_approved(self._policy):
                     self._policy.check_permission(
-                        name, args, confirmation_approved=approved is True
+                        policy_name, args, confirmation_approved=approved is True
                     )
                 else:
-                    self._policy.check_permission(name, args)
+                    self._policy.check_permission(policy_name, args)
             except ConfirmationRequiredError as err:
                 # Reaching here on an *approved* replay means one of two
                 # things, and both must still terminate rather than proceed:

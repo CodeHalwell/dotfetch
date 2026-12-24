@@ -22,13 +22,13 @@ import CodeBlock from '../../components/CodeBlock.astro';
   </ul>
   <h2>DotFetch</h2>
   <ul>
-    <li><code>register(...)</code>: register a callable as a tool, with tags, capabilities, metadata, and schema inference.</li>
+    <li><code>register(...)</code>: register a callable as a tool, with tags, capabilities, metadata, and schema inference. <code>idempotent=True</code> lets a timed-out call be retried.</li>
     <li><code>sync()</code>: synchronize tool definitions to the configured vector store.</li>
     <li><code>retrieve(...)</code> / <code>fetch(...)</code>: retrieve relevant tools for a query and return internal or provider-specific schemas (<code>retrieve_tools(...)</code> is the same as <code>fetch(...)</code>).</li>
     <li><code>execute(ToolCall)</code>: execute a selected call through the execution engine.</li>
     <li><code>close()</code>: release vector store, telemetry, and protocol resources.</li>
     <li><code>add_mcp_server(MCPServerConfig(command=[...] | url="https://..."))</code>: discover tools from a local (stdio) or remote (Streamable HTTP / SSE) MCP server; <code>register_mcp_server(...)</code> registers server metadata for semantic server selection.</li>
-    <li><code>serve_mcp(transport="stdio" | "http" | "sse", mode="dynamic" | "static" | "hybrid", expose=[...])</code>: expose the registry as an MCP server.</li>
+    <li><code>serve_mcp(transport="stdio" | "http" | "sse", mode="dynamic" | "static" | "hybrid", expose=[...], allow=[...], auth_token="...")</code>: expose the registry as an MCP server. <code>allow</code> names the only tools clients may find or run; <code>auth_token</code> is required as a bearer token on the HTTP transports.</li>
     <li><code>add_skills_from_directory(path)</code> / <code>retrieve_skills_as_prompt(query)</code>: load Agent Skills (<code>SKILL.md</code>) and inject only the relevant ones per prompt.</li>
     <li><code>sync(prune=True)</code>: also remove stored tools that are no longer registered.</li>
     <li><code>on_tool_call(callback)</code>: receive a <code>ToolCallEvent</code> after every execution, whichever framework drove it.</li>

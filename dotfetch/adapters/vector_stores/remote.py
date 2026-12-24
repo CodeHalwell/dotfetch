@@ -15,6 +15,7 @@ import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from dotfetch.schema.base import redact_url
 from dotfetch.schema.tool import ToolDefinition
 from dotfetch.utils.fingerprint import compute_tool_fingerprint
 
@@ -196,7 +197,7 @@ class QdrantVectorStore:
             prefer_grpc=prefer_grpc,
         )
 
-        logger.info(f"Initialized QdrantVectorStore with url={url}, collection={collection_name}")
+        logger.info(f"Initialized QdrantVectorStore with url={redact_url(url)}, collection={collection_name}")
 
     @property
     def dimension(self) -> int:
@@ -676,7 +677,7 @@ class ChromaVectorStore:
             self._client = chromadb.HttpClient(
                 host=url, headers={"Authorization": api_key} if api_key else None
             )
-            logger.info(f"Initialized ChromaVectorStore in remote mode: {url}")
+            logger.info(f"Initialized ChromaVectorStore in remote mode: {redact_url(url)}")
         elif persist_directory:
             # Persistent mode
             self._client = chromadb.PersistentClient(path=persist_directory)

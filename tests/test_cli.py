@@ -201,6 +201,7 @@ def test_serve_mcp_plumbs_transport_options() -> None:
         port=8765,
         path=None,
         expose=["tool_a1"],
+        allow=None,
     )
 
 

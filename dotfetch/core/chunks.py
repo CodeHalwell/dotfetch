@@ -182,9 +182,16 @@ def chunk_parent(entry: Any) -> tuple[str, str] | None:
         return None
     metadata = getattr(entry, "metadata", None) or {}
     name, namespace = metadata.get("parent_name"), metadata.get("parent_namespace")
-    if isinstance(name, str) and isinstance(namespace, str):
-        return namespace, name
-    return None
+    index = metadata.get("chunk")
+    if not (isinstance(name, str) and isinstance(namespace, str) and isinstance(index, int)):
+        return None
+    # The row's own identity follows from its parent's. One that disagrees was
+    # not written by this module, and would lend its score to another tool.
+    if entry.namespace != chunk_namespace(namespace) or entry.name != _chunk_name(
+        namespace, name, index
+    ):
+        return None
+    return namespace, name
 
 
 async def delete_tool_chunks(

@@ -68,6 +68,7 @@ from dotfetch.integrations.frameworks.base import (
     _resolve_pins,
     _run_coroutine_sync,
     _with_native_names,
+    convert_selection,
 )
 from dotfetch.integrations.frameworks.errors import MissingRequiredToolError
 from dotfetch.integrations.frameworks.live_wrappers import _PerCallBuilder
@@ -386,7 +387,7 @@ class DSPyAdapter(BaseFrameworkAdapter):
             tools_already_used=tools_already_used,
             **self._selection_kwargs(limit, score_threshold, namespaces, required, always_include),
         )
-        return [self._convert(spec, error_mode) for spec in specs]
+        return convert_selection(specs, lambda spec: self._convert(spec, error_mode))
 
     def agent_builder(
         self,
@@ -464,7 +465,7 @@ class DotFetchLiveDSPyReAct(_PerCallBuilder):
                     namespaces=kwargs.get("namespaces"),
                 ),
             )
-        return [adapter._convert(spec) for spec in specs]
+        return convert_selection(specs, adapter._convert)
 
     def _construct(self, tools: list[Any]) -> Any:
         try:

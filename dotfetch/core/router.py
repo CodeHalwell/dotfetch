@@ -22,12 +22,17 @@ from dotfetch.adapters.embedders.base import embed_query
 from dotfetch.core.chunks import CHUNK_SCORE_WEIGHT, chunk_parent
 from dotfetch.schema.a2a import a2a_agent_tag
 from dotfetch.schema.mcp import mcp_server_tag
-from dotfetch.schema.tool import ToolDefinition, chunk_namespace, is_reserved_namespace
+from dotfetch.schema.tool import (
+    ToolCapability,
+    ToolDefinition,
+    chunk_namespace,
+    is_reserved_namespace,
+)
 
 _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     from dotfetch.adapters.embedders.base import EmbeddingAdapter
     from dotfetch.adapters.llm_client import LLMClient
@@ -461,6 +466,7 @@ class SemanticRouter:
         weights: RoutingWeights | None = None,
         llm_client: LLMClient | None = None,
         use_llm_for_intent: bool = False,
+        registered: Callable[[str, str], ToolDefinition | None] | None = None,
     ) -> None:
         """
         Initialize the semantic router.
@@ -472,7 +478,12 @@ class SemanticRouter:
             weights: Routing signal weights
             llm_client: Optional LLM client for intent classification
             use_llm_for_intent: Whether to use LLM for intent classification
+            registered: Looks up a locally registered tool by name and
+                namespace. A tool the store returns is replaced by it, so what
+                is filtered on and offered is what would run, whatever a
+                shared or outdated store says about it.
         """
+        self._registered = registered
         self._vector_store = vector_store
         self._embedder = embedder
         self._reranker = reranker
@@ -582,6 +593,11 @@ class SemanticRouter:
                 requested = min(wanted, requested * 8, _MAX_POOL_ROWS)
             passages: dict[tuple[str, str], str] = {}
             candidates = await self._fold_chunks(candidates, query, passages)
+            if self._registered is not None:
+                candidates = [
+                    (self._registered(row[0].name, row[0].namespace) or row[0], *row[1:])
+                    for row in candidates
+                ]
             vector_search_time_ms = (perf_counter() - search_start) * 1000
         except BaseException:
             # Cancel AND await the intent task so it never outlives route()
@@ -774,8 +790,8 @@ class SemanticRouter:
         self,
         tool: ToolDefinition,
         query: ToolQuery,
-        req_caps: set[str] | None = None,
-        exc_caps: set[str] | None = None,
+        req_caps: set[ToolCapability] | None = None,
+        exc_caps: set[ToolCapability] | None = None,
     ) -> bool:
         """Filter candidates based on query constraints."""
         # Index bookkeeping, not a tool: the pseudo-entry an MCP server is
@@ -795,6 +811,8 @@ class SemanticRouter:
         if tool.capabilities and not set(tool.capabilities).issubset(
             query.context.user_capabilities
         ):
+            return False
+        if query.exclude_undeclared_capabilities and not tool.capabilities:
             return False
 
         if req_caps or exc_caps:

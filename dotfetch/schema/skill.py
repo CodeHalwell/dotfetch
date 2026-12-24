@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from dotfetch.schema.base import reject_newlines
+from dotfetch.schema.base import NAMESPACE_PATTERN, clean_json, reject_newlines
 
 
 class SkillCategory(str, Enum):
@@ -51,7 +51,9 @@ class Skill(BaseModel):
 
     # Identity
     name: str = Field(..., min_length=1, max_length=128)
-    namespace: str = Field(default="default")
+    namespace: str = Field(
+        default="default", min_length=1, max_length=200, pattern=NAMESPACE_PATTERN
+    )
 
     # Content
     description: str = Field(..., min_length=10, max_length=2000)
@@ -83,6 +85,8 @@ class Skill(BaseModel):
     model_config = ConfigDict(extra="ignore", validate_assignment=True)
 
     _reject_newline_identifiers = field_validator("name", "namespace")(reject_newlines)
+
+    _clean_text = field_validator("*", mode="before")(clean_json)
 
     @field_validator("name")
     @classmethod

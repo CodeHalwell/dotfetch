@@ -189,8 +189,8 @@ class ToolInvocationContext:
 
     Propagation follows :mod:`contextvars`: it reaches async handlers and
     sync handlers (dispatched with :func:`asyncio.to_thread`, which copies
-    the context), but not out-of-process executors such as the sandbox or
-    remote MCP/A2A/HTTP executors.
+    the context), but not tools that run elsewhere
+    (MCP, A2A or HTTP).
     """
 
     #: Canonical framework name, e.g. ``"pydantic_ai"``.

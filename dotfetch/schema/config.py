@@ -21,16 +21,22 @@ from dotfetch.schema.base import (
     MCPTransport,
     check_mcp_endpoint,
     is_http_url,
+    redact_url,
     reject_newlines,
     resolve_mcp_transport,
 )
+from dotfetch.schema.tool import ToolCapability
 
 
 class VectorStoreConfig(BaseModel):
     """Configuration for vector store backend."""
 
     type: Literal["memory", "qdrant", "chroma", "pgvector", "lancedb"] = "memory"
-    url: str | None = None
+    url: str | None = Field(
+        default=None,
+        description="Server URL. Kept out of repr(): a pgvector one holds the password.",
+        repr=False,
+    )
     api_key: str | None = Field(
         default=None,
         description=(
@@ -262,9 +268,25 @@ class ExecutionConfig(BaseModel):
     max_retries: int = 3
     circuit_breaker_threshold: int = 5
     circuit_breaker_timeout_s: int = 60
-    enable_sandbox: bool = False
-    sandbox_type: Literal["none", "subprocess", "docker"] = "none"
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_sandbox(cls, data: Any) -> Any:
+        """Refuse the sandbox settings, which never did anything.
+
+        Ignoring them, as an unknown field would be, leaves someone believing
+        their tools are isolated.
+        """
+        if isinstance(data, dict) and (
+            data.get("enable_sandbox") or data.get("sandbox_type") not in (None, "none")
+        ):
+            raise ValueError(
+                "enable_sandbox and sandbox_type were removed in 0.29.0: dotfetch has no "
+                "sandbox and never had one. Tools run in this process with its permissions; "
+                "isolate the process itself, or the tool behind an MCP or HTTP server."
+            )
+        return data
 
 
 class TelemetryConfig(BaseModel):
@@ -272,9 +294,18 @@ class TelemetryConfig(BaseModel):
 
     enabled: bool = True
     type: Literal["console", "opentelemetry", "prometheus"] = "console"
-    otlp_endpoint: str | None = None
+    otlp_endpoint: str | None = Field(
+        default=None,
+        description=(
+            "Recorded on the adapter for your own exporter set-up. dotfetch does not "
+            "export to it: configure the OpenTelemetry SDK in the application."
+        ),
+    )
     service_name: str = "dotfetch"
-    prometheus_port: int = 9090
+    prometheus_port: int = Field(
+        default=9090,
+        description="Recorded on the adapter. dotfetch does not open a port: serve its metrics.",
+    )
 
 
 class MCPServerConfig(BaseModel):
@@ -322,6 +353,20 @@ class MCPServerConfig(BaseModel):
         gt=0,
         description="HTTP request timeout for remote transports, in seconds.",
     )
+    capabilities: list[ToolCapability] = Field(
+        default_factory=lambda: [ToolCapability.EXTERNAL_API],
+        description=(
+            "Capabilities given to every tool imported from this server. The server does not declare any, "
+            "and a tool that declares none passes every ``allowed_capabilities`` list."
+        ),
+    )
+    confirm_destructive: bool = Field(
+        default=True,
+        description=(
+            "Require human confirmation for tools the server marks with "
+            "``destructiveHint: true``."
+        ),
+    )
 
     model_config = ConfigDict(validate_assignment=True)
 
@@ -366,6 +411,13 @@ class A2AAgentConfig(BaseModel):
         ),
         repr=False,
     )
+    capabilities: list[ToolCapability] = Field(
+        default_factory=lambda: [ToolCapability.EXTERNAL_API],
+        description=(
+            "Capabilities given to every tool made from this agent's skills. The agent does not declare any, "
+            "and a tool that declares none passes every ``allowed_capabilities`` list."
+        ),
+    )
 
     model_config = ConfigDict(validate_assignment=True)
 
@@ -375,7 +427,7 @@ class A2AAgentConfig(BaseModel):
     @classmethod
     def _http_url(cls, value: str) -> str:
         if not is_http_url(value):
-            raise ValueError(f"'url' must be an http(s) URL, got {value!r}.")
+            raise ValueError(f"'url' must be an http(s) URL, got {redact_url(value)!r}.")
         return value
 
 
