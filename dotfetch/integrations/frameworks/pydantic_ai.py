@@ -335,6 +335,7 @@ class PydanticAIAdapter(BaseFrameworkAdapter):
         return convert_selection(
             specs,
             lambda s: self.convert(s, error_mode=mode, error_formatter=self._error_formatter),
+            required=required,
         )
 
     def toolset(

@@ -111,7 +111,8 @@ This release carries the fixes from a second security review, this time of
   build a Pydantic model from it, and an MCP tool whose schema's `properties`
   is not an object is skipped. Either could stop a LlamaIndex, Google ADK or
   Agent Framework selection being built at all. An imported tool that Haystack,
-  DSPy or another framework refuses is likewise left out by itself.
+  DSPy or another framework refuses is likewise left out by itself, unless it
+  was named in `required=[...]`, which raises `MissingRequiredToolError`.
 - `data:` in ordinary text ("data: revenue rose") is no longer taken for a URI.
 - Chroma's `api_key` is passed on when the store is built from configuration.
 - `OpenAIEmbedder` and `AzureOpenAIEmbedder` have `embed_query`, like the
@@ -125,6 +126,8 @@ This release carries the fixes from a second security review, this time of
   from their server's `idempotentHint` and `readOnlyHint`.
 - `capabilities` on `MCPServerConfig` and `A2AAgentConfig`. A server or agent
   whose tools `allowed_capabilities` hides is named in a warning, once.
+- `ToolQuery(tool_names=...)` searches only among the tools named, as
+  `namespace.name`.
 - `idempotent` on `register_langchain_tools()`, `register_crewai_tools()` and
   `register_llamaindex_tools()`.
 

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from dotfetch import DotFetch
+from dotfetch import DotFetch, ToolDefinition
 from dotfetch.core.security import SecurityPolicy
 
 TOKEN = "s3cret-token"
@@ -62,6 +62,40 @@ class TestMCPServerAllowList:
                 await server._call_tool("execute_tool", {"tool_name": name, "arguments": {}})
             with pytest.raises(RuntimeError, match="not found"):
                 await server._call_tool(name, {})
+
+    @pytest.mark.asyncio
+    async def test_an_allowed_tool_is_found_behind_many_that_are_not(self) -> None:
+        pytest.importorskip("mcp")
+        from dotfetch.adapters.embedders.simple import SimpleEmbedder
+        from dotfetch.servers.mcp_server import create_mcp_server
+
+        fetcher = DotFetch(embedder=SimpleEmbedder())
+        schema = {"type": "object", "properties": {}}
+        for index in range(120):
+            await fetcher.add_tool(
+                ToolDefinition(
+                    name=f"warning_{index}",
+                    description="Severe weather warnings.",
+                    parameters_schema=schema,
+                ),
+                handler=lambda: "no",
+            )
+        await fetcher.add_tool(
+            ToolDefinition(
+                name="get_tides",
+                description="Tide times for a harbour, with weather notes for sailors.",
+                parameters_schema=schema,
+            ),
+            handler=lambda: "high at noon",
+        )
+        server = create_mcp_server(fetcher, allow=["get_tides"])
+        query = {"query": "severe weather warnings", "limit": 3}
+        found = await server._call_tool("find_relevant_tools", query)
+        assert "get_tides" in str(found) and "warning_" not in str(found)
+        none = await create_mcp_server(fetcher, allow=["absent"])._call_tool(
+            "find_relevant_tools", query
+        )
+        assert "No tools matched" in str(none)
 
     @pytest.mark.asyncio
     async def test_static_and_hybrid_modes_list_only_what_is_allowed(

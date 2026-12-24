@@ -191,7 +191,9 @@ class DotFetchHaystackSelector:
 
     def _publish(self, run: _Run, specs: list[ToolSpec]) -> None:
         run.specs = list(specs)
-        run.tools = convert_selection(specs, self._adapter._convert)
+        run.tools = convert_selection(
+            specs, self._adapter._convert, required=self._selection.get("required")
+        )
 
     # -- haystack objects ----------------------------------------------------
 

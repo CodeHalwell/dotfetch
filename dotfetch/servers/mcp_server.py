@@ -68,9 +68,6 @@ logger = logging.getLogger(__name__)
 _FIND_LIMIT_MIN = 1
 _FIND_LIMIT_MAX = 50
 
-#: Matches no tool: an empty ``ToolQuery.namespaces`` would mean "every one".
-_NO_NAMESPACE = "__none__"
-
 #: Characters allowed in a wire-level MCP tool name. The spec recommends
 #: ``[A-Za-z0-9_.-]``; the Claude API is stricter (no dots), so dots are
 #: swapped for underscores when a namespace has to be folded into a name.
@@ -834,13 +831,11 @@ class MCPServer:
         context = ConversationContext(query=query)
         tool_query = ToolQuery(context=context, limit=limit, score_threshold=0.0)
         if self._allow is not None:
-            # Search wider, in the namespaces it covers, then keep what it admits.
-            tool_query.limit = _FIND_LIMIT_MAX
-            tool_query.namespaces = sorted(
-                {tool.namespace for tool in await self.fetcher.list_tools() if self._allowed(tool)}
-            ) or [_NO_NAMESPACE]
+            allowed = [tool for tool in await self.fetcher.list_tools() if self._allowed(tool)]
+            tool_query.namespaces = sorted({tool.namespace for tool in allowed})
+            tool_query.tool_names = frozenset(f"{tool.namespace}.{tool.name}" for tool in allowed)
         result = await self.fetcher.retrieve(tool_query)
-        found = [scored for scored in result.tools if self._allowed(scored.tool)][:limit]
+        found = [scored for scored in result.tools if self._allowed(scored.tool)]
 
         if not found:
             return [_text_block(f"No tools matched {query!r}. Try rephrasing the task.")]

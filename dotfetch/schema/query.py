@@ -97,6 +97,10 @@ class ToolQuery(BaseModel):
     #: for ``None`` and an empty list; naming both searches the tools of
     #: either.
     a2a_agents: list[str] | None = None
+    #: Search only among these tools, named as ``namespace.name``. The search
+    #: widens until it has found them, however many others rank ahead, up to a
+    #: few thousand. ``None`` is no scope; an empty set matches nothing.
+    tool_names: frozenset[str] | None = None
     exclude_deprecated: bool = True
     exclude_unhealthy: bool = True
     #: Leave out tools that declare no capabilities at all. Set by a security

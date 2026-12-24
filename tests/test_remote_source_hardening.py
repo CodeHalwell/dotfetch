@@ -251,6 +251,35 @@ class TestRemoteTools:
             convert_selection([spec_from_tool(fetcher, _tool("odd"))], refuse_odd)
 
     @pytest.mark.asyncio
+    async def test_a_required_tool_a_framework_refuses_is_an_error(self) -> None:
+        from dotfetch.integrations.frameworks.base import (
+            BaseFrameworkAdapter,
+            MissingRequiredToolError,
+        )
+
+        class Picky(BaseFrameworkAdapter):
+            @staticmethod
+            def convert(spec: Any) -> str:
+                if spec._namespace == "remote":
+                    raise ValueError("not a valid JSON schema")
+                return f"{spec._namespace}.{spec.name}"
+
+        fetcher = DotFetch(embedder=SimpleEmbedder())
+        await fetcher.add_tool(_tool("good"), handler=lambda: 1)
+        await fetcher.add_tool(
+            _tool("odd", namespace="remote", source=ToolSource.MCP_SERVER), handler=lambda: 1
+        )
+        select = Picky(fetcher).select
+        # Pinned after the search, and already in what the search found.
+        for limit, name in ((1, "remote.odd"), (5, "remote.odd"), (5, "odd")):
+            with pytest.raises(MissingRequiredToolError, match="odd"):
+                await select("the good tool", limit=limit, required=[name])
+        assert await select("the good tool", limit=5, always_include=["odd"]) == ["default.good"]
+        # Another tool of that name will do for a pin that names no namespace.
+        await fetcher.add_tool(_tool("odd", namespace="local"), handler=lambda: 1)
+        assert "local.odd" in await select("the good tool", limit=5, required=["odd"])
+
+    @pytest.mark.asyncio
     async def test_a_parameter_named_model_config_reaches_the_tool(self) -> None:
         from dotfetch.integrations.frameworks.base import spec_from_tool
 

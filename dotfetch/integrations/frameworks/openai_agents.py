@@ -426,6 +426,7 @@ class OpenAIAgentsAdapter(BaseFrameworkAdapter):
         return convert_selection(
             specs,
             lambda s: self.convert(s, error_mode=mode, error_formatter=self._error_formatter),
+            required=required,
         )
 
     async def dynamic_tools(

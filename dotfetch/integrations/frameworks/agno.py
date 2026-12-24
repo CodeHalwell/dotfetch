@@ -348,7 +348,7 @@ class _RunSelector:
                     namespaces=kwargs.get("namespaces"),
                 ),
             )
-        return convert_selection(specs, adapter._convert)
+        return convert_selection(specs, adapter._convert, required=kwargs.get("required"))
 
 
 def _has_async_db(agent: Any) -> bool:
@@ -484,7 +484,9 @@ class AgnoAdapter(BaseFrameworkAdapter):
             tools_already_used=tools_already_used,
             **self._selection_kwargs(limit, score_threshold, namespaces, required, always_include),
         )
-        return convert_selection(specs, lambda spec: self._convert(spec, error_mode))
+        return convert_selection(
+            specs, lambda spec: self._convert(spec, error_mode), required=required
+        )
 
     def agent(
         self,

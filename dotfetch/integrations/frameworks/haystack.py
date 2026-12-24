@@ -444,7 +444,9 @@ class HaystackAdapter(BaseFrameworkAdapter):
             tools_already_used=tools_already_used,
             **self._selection_kwargs(limit, score_threshold, namespaces, required, always_include),
         )
-        return convert_selection(specs, lambda spec: self._convert(spec, error_mode))
+        return convert_selection(
+            specs, lambda spec: self._convert(spec, error_mode), required=required
+        )
 
     async def live_tools(
         self, query: str, *, limit: int | None = None, **select_kwargs: Any

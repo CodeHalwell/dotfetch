@@ -387,7 +387,9 @@ class DSPyAdapter(BaseFrameworkAdapter):
             tools_already_used=tools_already_used,
             **self._selection_kwargs(limit, score_threshold, namespaces, required, always_include),
         )
-        return convert_selection(specs, lambda spec: self._convert(spec, error_mode))
+        return convert_selection(
+            specs, lambda spec: self._convert(spec, error_mode), required=required
+        )
 
     def agent_builder(
         self,
@@ -465,7 +467,7 @@ class DotFetchLiveDSPyReAct(_PerCallBuilder):
                     namespaces=kwargs.get("namespaces"),
                 ),
             )
-        return convert_selection(specs, adapter._convert)
+        return convert_selection(specs, adapter._convert, required=kwargs.get("required"))
 
     def _construct(self, tools: list[Any]) -> Any:
         try:

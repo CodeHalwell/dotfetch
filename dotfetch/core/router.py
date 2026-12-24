@@ -298,14 +298,14 @@ class RoutingSignals:
 MIN_CANDIDATE_POOL = 32
 
 #: How many times :meth:`SemanticRouter.route` may search again for a wider
-#: pool when rows that are not tools of their own (server and agent entries,
-#: pieces of long descriptions) crowded tools out of the first one. It stops
-#: sooner, as soon as the pool is full or the store has no more rows.
+#: pool when other rows crowded tools out of the first one: rows that are not
+#: tools of their own (server and agent entries, pieces of long descriptions),
+#: and tools outside the ``tool_names`` a query is limited to. It stops sooner,
+#: as soon as the pool is full or the store has no more rows.
 _MAX_POOL_WIDENINGS = 6
 
-#: The widest that search may get. Every row short of it that is not a tool is
-#: an MCP server's or A2A agent's entry or a piece of a long description, so
-#: reaching it takes thousands of those ranked ahead of the tools asked for.
+#: The widest that search may get. Reaching it takes thousands of such rows
+#: ranked ahead of the tools asked for.
 _MAX_POOL_ROWS = 4096
 
 
@@ -323,12 +323,12 @@ def _with_passage(tool: ToolDefinition, passages: dict[tuple[str, str], str]) ->
     return tool.model_copy(update={"description": f"{passage} {tool.description}"[:2000]})
 
 
-def _distinct_tools(candidates: Sequence[Any]) -> int:
+def _distinct_tools(candidates: Sequence[Any], only: frozenset[str] | None = None) -> int:
     """How many tools a page of search results amounts to.
 
     A piece of a long description counts as the tool it was cut from, once
     however many of its pieces are there; an MCP server's or A2A agent's entry
-    counts as none.
+    counts as none. With ``only``, neither does a tool it does not name.
     """
     tools: set[tuple[str, str]] = set()
     for candidate in candidates:
@@ -338,6 +338,8 @@ def _distinct_tools(candidates: Sequence[Any]) -> int:
             tools.add(parent)
         elif not is_reserved_namespace(entry.namespace):
             tools.add((entry.namespace, entry.name))
+    if only is not None:
+        return sum(f"{namespace}.{name}" in only for namespace, name in tools)
     return len(tools)
 
 
@@ -505,7 +507,8 @@ class SemanticRouter:
             Routing result with scores and timings
         """
         scoped = query.mcp_servers is not None or query.a2a_agents is not None
-        if scoped and not query.mcp_servers and not query.a2a_agents:
+        nothing_named = query.tool_names is not None and not query.tool_names
+        if nothing_named or (scoped and not query.mcp_servers and not query.a2a_agents):
             # A scope that names nothing matches nothing. Stores read an empty
             # tag filter as no filter at all, so the search would have run in
             # full only for every candidate to be rejected afterwards.
@@ -564,6 +567,8 @@ class SemanticRouter:
             # Wide enough for re-scoring to change the answer; see
             # MIN_CANDIDATE_POOL for why ``limit * 4`` alone was not.
             pool = requested = max(query.limit * 4, MIN_CANDIDATE_POOL)
+            if query.tool_names is not None:
+                pool = min(pool, len(query.tool_names))
             for _ in range(_MAX_POOL_WIDENINGS + 1):
                 candidates = await self._vector_store.search(
                     query_vector=query_embedding,
@@ -577,7 +582,7 @@ class SemanticRouter:
                 # never be returned, and a long description is indexed in
                 # pieces, several of which may be one tool's. What the pool
                 # needs is that many tools, so count those.
-                found = _distinct_tools(candidates)
+                found = _distinct_tools(candidates, query.tool_names)
                 if (
                     found >= pool
                     or len(candidates) < requested  # the store has no more to give
@@ -802,6 +807,11 @@ class SemanticRouter:
         if query.exclude_deprecated and tool.deprecated:
             return False
         if query.namespaces and tool.namespace not in query.namespaces:
+            return False
+        if (
+            query.tool_names is not None
+            and f"{tool.namespace}.{tool.name}" not in query.tool_names
+        ):
             return False
 
         # Permission context: a tool needing a capability the caller does not

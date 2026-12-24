@@ -1068,19 +1068,29 @@ def _with_native_names(fetcher: DotFetch, specs: list[ToolSpec]) -> list[ToolSpe
 
 
 def convert_selection(
-    specs: Sequence[ToolSpec], convert: Callable[[ToolSpec], Any]
+    specs: Sequence[ToolSpec],
+    convert: Callable[[ToolSpec], Any],
+    *,
+    required: Sequence[str] | None = None,
 ) -> list[Any]:
     """``convert`` each spec, leaving out an imported tool the framework refuses.
 
     Some frameworks check a tool's schema when the tool is built, and the
     schema of an MCP tool is whatever its server sent: one bad one must not
     cost the turn every other tool. A tool defined locally still raises, where
-    its author will see it.
+    its author will see it, and so does leaving a name in ``required`` with no
+    tool to answer to it.
+
+    Raises:
+        MissingRequiredToolError: The framework refused a required tool.
     """
     from dotfetch.schema.tool import ToolSource
 
     converted: list[Any] = []
+    names: set[str] = set()
+    refused: dict[str, Exception] = {}
     for spec in specs:
+        own_names = (spec.name, f"{spec._namespace}.{spec.name}")
         try:
             converted.append(convert(spec))
         except ImportError:  # the framework itself is missing
@@ -1094,6 +1104,14 @@ def convert_selection(
                 spec.qualified_name,
                 exc,
             )
+            refused.update(dict.fromkeys(own_names, exc))
+        else:
+            names.update(own_names)
+    for name in required or ():
+        if name in refused and name not in names:
+            raise MissingRequiredToolError(
+                f"required tool {name!r} cannot be represented in this framework: {refused[name]}"
+            ) from refused[name]
     return converted
 
 
@@ -1572,4 +1590,4 @@ class BaseFrameworkAdapter:
                 limit, score_threshold, namespaces, required, always_include
             ),
         )
-        return convert_selection(specs, self.convert)
+        return convert_selection(specs, self.convert, required=required)
