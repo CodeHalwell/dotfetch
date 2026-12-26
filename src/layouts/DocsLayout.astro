@@ -3,62 +3,163 @@ import '../styles/global.css';
 import { SITE_VERSION } from '../lib/version';
 interface Link { label: string; href: string }
 interface Section { section: string; links: Link[] }
-const { title = 'dotfetch Docs', description = 'Universal tool orchestration for LLM agents.' } = Astro.props;
+const { home = false, title = 'dotfetch Docs', description = 'Python tools for AI agents.' } = Astro.props;
+const frameworks = [
+  ['Microsoft Agent Framework', 'agent-framework'],
+  ['LangChain', 'langchain'],
+  ['LangGraph', 'langgraph'],
+  ['LlamaIndex', 'llamaindex'],
+  ['CrewAI', 'crewai'],
+  ['Google ADK', 'google-adk'],
+  ['Pydantic AI', 'pydantic-ai'],
+  ['OpenAI Agents SDK', 'openai-agents'],
+  ['Haystack', 'haystack'],
+  ['Agno', 'agno'],
+  ['AWS Strands Agents', 'strands'],
+  ['DSPy', 'dspy'],
+];
 const nav: Section[] = [
-  { section: 'Start', links: [{label:'Home',href:'/dotfetch/'},{label:'Quickstart',href:'/dotfetch/docs/getting-started/'},{label:'Implementation Journey',href:'/dotfetch/docs/journey/'}]},
-  { section: 'Core', links: [{label:'Architecture',href:'/dotfetch/docs/architecture/'},{label:'Configuration',href:'/dotfetch/docs/configuration/'},{label:'API Reference',href:'/dotfetch/docs/api/'}]},
-  { section: 'Integrations', links: [{label:'Frameworks overview',href:'/dotfetch/docs/frameworks/'},{label:'Providers',href:'/dotfetch/docs/providers/'},{label:'Operations',href:'/dotfetch/docs/operations/'}]},
-  { section: 'Framework guides', links: [
-    {label:'Microsoft Agent Framework',href:'/dotfetch/docs/frameworks/agent-framework/'},
-    {label:'LangChain',href:'/dotfetch/docs/frameworks/langchain/'},
-    {label:'LangGraph',href:'/dotfetch/docs/frameworks/langgraph/'},
-    {label:'LlamaIndex',href:'/dotfetch/docs/frameworks/llamaindex/'},
-    {label:'CrewAI',href:'/dotfetch/docs/frameworks/crewai/'},
-    {label:'Google ADK',href:'/dotfetch/docs/frameworks/google-adk/'},
-    {label:'Pydantic AI',href:'/dotfetch/docs/frameworks/pydantic-ai/'},
-    {label:'OpenAI Agents SDK',href:'/dotfetch/docs/frameworks/openai-agents/'},
-    {label:'Haystack',href:'/dotfetch/docs/frameworks/haystack/'},
-    {label:'Agno',href:'/dotfetch/docs/frameworks/agno/'},
+  { section: 'Getting started', links: [
+    { label: 'Overview', href: '/dotfetch/' },
+    { label: 'Quickstart', href: '/dotfetch/docs/getting-started/' },
+    { label: 'How it works', href: '/dotfetch/docs/journey/' },
   ]},
-  { section: 'Advanced guides', links: [
-    {label:'Advanced Agent Framework',href:'/dotfetch/docs/frameworks/agent-framework/advanced/'},
-    {label:'Advanced LangChain',href:'/dotfetch/docs/frameworks/langchain/advanced/'},
-    {label:'Advanced LangGraph',href:'/dotfetch/docs/frameworks/langgraph/advanced/'},
-    {label:'Advanced LlamaIndex',href:'/dotfetch/docs/frameworks/llamaindex/advanced/'},
-    {label:'Advanced CrewAI',href:'/dotfetch/docs/frameworks/crewai/advanced/'},
-    {label:'Advanced Google ADK',href:'/dotfetch/docs/frameworks/google-adk/advanced/'},
-    {label:'Advanced Pydantic AI',href:'/dotfetch/docs/frameworks/pydantic-ai/advanced/'},
-    {label:'Advanced OpenAI Agents',href:'/dotfetch/docs/frameworks/openai-agents/advanced/'},
-    {label:'Advanced Haystack',href:'/dotfetch/docs/frameworks/haystack/advanced/'},
-    {label:'Advanced Agno',href:'/dotfetch/docs/frameworks/agno/advanced/'},
+  { section: 'Core concepts', links: [
+    { label: 'Architecture', href: '/dotfetch/docs/architecture/' },
+    { label: 'Configuration', href: '/dotfetch/docs/configuration/' },
+    { label: 'Quick reference', href: '/dotfetch/docs/quick-reference/' },
+    { label: 'API reference', href: '/dotfetch/docs/api/' },
   ]},
+  { section: 'Integrations', links: [
+    { label: 'Frameworks overview', href: '/dotfetch/docs/frameworks/' },
+    { label: 'Providers', href: '/dotfetch/docs/providers/' },
+    { label: 'Operations', href: '/dotfetch/docs/operations/' },
+  ]},
+  { section: 'Framework guides', links: frameworks.map(([label, slug]) => ({
+    label, href: `/dotfetch/docs/frameworks/${slug}/`,
+  }))},
+  { section: 'Advanced guides', links: frameworks.map(([name, slug]) => ({
+    label: `Advanced ${name}`, href: `/dotfetch/docs/frameworks/${slug}/advanced/`,
+  }))},
 ];
 ---
-<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width"/><meta name="description" content={description}/><title>{title}</title></head>
-<body><a href="#main-content" class="skip-link">Skip to main content</a><div class="shell"><aside class="sidebar"><a class="brand" href="/dotfetch/"><span class="logo" aria-hidden="true"></span><div><h1>dotfetch</h1><p>v{SITE_VERSION} docs</p></div></a><nav aria-label="Sidebar navigation">
-        {nav.map(({section,links})=>{
-          const sectionId = `nav-${section.toLowerCase().replace(/\s+/g, '-')}`;
-          return (
-            <div class="nav-section">
-              <h2 id={sectionId}>{section}</h2>
-              <ul aria-labelledby={sectionId} role="list" style="list-style:none;padding:0;margin:0">
-                {links.map(({label,href})=>{
-                  const isActive = Astro.url.pathname === href || Astro.url.pathname === href + '/';
-                  return (
-                    <li>
-                      <a href={href} aria-current={isActive ? 'page' : undefined} style={isActive ? "color: var(--text); font-weight: 600; background: var(--panel2);" : undefined}>{label}</a>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          );
-        })}
-        <div class="nav-section">
-          <h2 id="nav-project">Project</h2>
-          <ul aria-labelledby="nav-project" role="list" style="list-style:none;padding:0;margin:0">
-            <li><a href="https://github.com/CodeHalwell/dotfetch">GitHub</a></li>
-            <li><a href="/dotfetch/docs/quick-reference/" aria-current={Astro.url.pathname === '/dotfetch/docs/quick-reference/' ? 'page' : undefined} style={Astro.url.pathname === '/dotfetch/docs/quick-reference/' ? 'color: var(--text); font-weight: 600; background: var(--panel2);' : undefined}>Quick reference</a></li>
-          </ul>
-        </div>
-        </nav></aside><main class="main" id="main-content" tabindex="-1"><div class="topbar"><span>Context is precious. Execution is sacred. Trust is earned.</span><span class="pill">Python 3.10–3.13</span></div><div class="content"><slot /></div><footer class="footer">Built with Astro, React, and TypeScript. Documentation reflects dotfetch {SITE_VERSION}.</footer></main></div></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width"/>
+  <meta name="description" content={description}/>
+  <title>{title}</title>
+  <link rel="icon" href="/dotfetch/dot.svg"/>
+  <script is:inline>
+    try {
+      if (localStorage.getItem('docs-theme') === 'dark') document.documentElement.dataset.theme = 'dark';
+    } catch {}
+  </script>
+</head>
+<body class:list={{ home }}>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+  <header>
+    <div class="bar">
+      <button id="menu" aria-expanded="false" aria-controls="navigation" aria-label="Toggle navigation">☰</button>
+      <a class="brand" href="/dotfetch/"><img src="/dotfetch/dot.svg" width="32" height="32" alt=""/><span>Dot<b>Fetch</b></span></a>
+        {home ? <div class="links">
+        <a href="#playground">Playground</a>
+        <a href="/dotfetch/docs/getting-started/">Docs</a>
+        <a href="/dotfetch/docs/api/">API</a>
+      </div> : <span class="version">v{SITE_VERSION}</span>}
+      <button id="search" aria-label="Search documentation pages">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="8" r="6"/><path d="M12 12l6 6"/></svg>
+        <span>Search docs</span><kbd>/</kbd>
+      </button>
+      {!home && <button id="theme" aria-label="Dark mode" aria-pressed="false" title="Toggle dark mode">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 14A10 10 0 0 1 10 3a9.5 9.5 0 1 0 11 11Z"/></svg>
+      </button>}
+      <a class="repo"  href="https://github.com/CodeHalwell/dotfetch">GitHub <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 10l8-8M3 2h7v7"/></svg></a>
+    </div>
+  </header>
+  <div class="shell">
+    <nav id="navigation" aria-label="Documentation">
+      {nav.map(({section,links}) => (
+        <section>
+          <h2>{section}</h2>
+          {links.map(({label,href}) => (
+            <a href={href} aria-current={Astro.url.pathname.replace(/\/?$/, '/') === href ? 'page' : undefined}>{label}</a>
+          ))}
+        </section>
+      ))}
+    </nav>
+    <main id="main-content" tabindex="-1">
+      <slot />
+      <footer>dotfetch v{SITE_VERSION} · <a href="https://github.com/CodeHalwell/dotfetch/issues">Report an issue</a></footer>
+    </main>
+  </div>
+  <dialog aria-label="Search documentation">
+    <form method="dialog"><input type="search" aria-label="Search pages" placeholder="Search documentation pages…" autofocus/><button>Close</button></form>
+    <div id="results"></div>
+  </dialog>
+  <script>
+    const theme = document.querySelector<HTMLButtonElement>('#theme');
+    if (theme) {
+      const root = document.documentElement;
+      theme.setAttribute('aria-pressed', String(root.dataset.theme === 'dark'));
+      theme.onclick = () => {
+        const dark = root.dataset.theme !== 'dark';
+        root.dataset.theme = dark ? 'dark' : 'light';
+        theme.setAttribute('aria-pressed', String(dark));
+        try { localStorage.setItem('docs-theme', root.dataset.theme); } catch {}
+      };
+    }
+    const menu = document.querySelector<HTMLButtonElement>('#menu')!;
+    const navigation = document.querySelector('nav')!;
+    menu.onclick = () => menu.setAttribute('aria-expanded', String(navigation.classList.toggle('open')));
+    document.addEventListener('keydown', e => {
+      if (!dialog.open && e.key === 'Escape' && navigation.classList.contains('open')) {
+        menu.click();
+        menu.focus();
+      }
+      if (!(e.target instanceof HTMLInputElement) && e.key === '/' && !dialog.open && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        search.click();
+      }
+    });
+    const search = document.querySelector<HTMLButtonElement>('#search')!;
+    const dialog = document.querySelector('dialog')!;
+    const input = dialog.querySelector('input')!;
+    const results = document.querySelector('#results')!;
+    function filterPages() {
+      const matches = Array.from(navigation.querySelectorAll('a'))
+        .filter(link => link.textContent?.toLowerCase().includes(input.value.trim().toLowerCase()));
+      results.replaceChildren(...matches.map(link => link.cloneNode(true)));
+      if (!matches.length) results.textContent = 'No matching pages';
+    }
+    search.onclick = () => {
+      input.value = '';
+      filterPages();
+      dialog.showModal();
+    };
+    input.oninput = filterPages;
+    input.onkeydown = e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        results.querySelector('a')?.click();
+      }
+    };
+    document.querySelectorAll('.code-block, .terminal').forEach(block => {
+      if (block.closest('astro-island')) return;
+      const button = block.querySelector('button') ?? document.createElement('button');
+      button.className = 'copy';
+      if (!button.hasAttribute('aria-label')) button.setAttribute('aria-label', 'Copy code');
+      block.append(button);
+      button.setAttribute('aria-live', 'polite');
+      button.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(block.querySelector('code')!.textContent!);
+          button.textContent = 'Copied';
+        } catch {
+          button.textContent = 'Select to copy';
+        }
+        setTimeout(() => button.textContent = '', 1800);
+      };
+    });
+  </script>
+</body></html>

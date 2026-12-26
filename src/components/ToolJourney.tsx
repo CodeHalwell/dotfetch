@@ -42,18 +42,6 @@ export default function ToolJourney({ stages }: Props) {
             aria-controls="journey-tabpanel"
             id={`journey-tab-${i}`}
             onClick={() => setActive(i)}
-            style={{
-              padding: '1rem',
-              borderRadius: '1rem',
-              border: '1px solid var(--line)',
-              background:
-                i === active
-                  ? 'linear-gradient(135deg,#6ee7f9,#95f985)'
-                  : '#101827',
-              color: i === active ? '#071018' : 'var(--text)',
-              fontWeight: 800,
-              cursor: 'pointer',
-            }}
           >
             {i + 1}. {s.title}
           </button>

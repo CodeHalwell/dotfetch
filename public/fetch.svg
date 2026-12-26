@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 850 430" fill="none">
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#00ddff" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#00ddff" stop-opacity="0"/>
+    </radialGradient>
+    <marker id="dot" markerWidth="10" markerHeight="10" refX="5" refY="5" markerUnits="userSpaceOnUse">
+      <circle cx="5" cy="5" r="5" fill="#acb5be"/>
+    </marker>
+  </defs>
+  <g stroke="#525c67" stroke-width="1.5" marker-start="url(#dot)" marker-end="url(#dot)">
+    <path d="M14 161 88 87H199L254 142 364 32" marker-mid="url(#dot)"/>
+    <path d="M254 142H417V212M417 142 491 68H556"/>
+    <path d="M64 267 119 212H242L297 267"/>
+    <path d="M225 396H383L466 313 556 383H720" marker-mid="url(#dot)"/>
+    <path d="M417 267 466 313M556 383 648 291H777L835 233"/>
+  </g>
+  <g fill="#acb5be"><circle cx="119" cy="212" r="5"/><circle cx="648" cy="291" r="5"/><circle cx="777" cy="291" r="5"/></g>
+  <g stroke="#00daf7" transform="translate(721 140)">
+    <circle r="100" opacity=".46" stroke-width="2"/>
+    <circle r="70" opacity=".75" stroke-width="2"/>
+    <circle r="41" stroke-width="3"/>
+    <circle r="56" fill="url(#halo)" stroke="none"/>
+  </g>
+  <path id="route" d="M14 396 70 340H225L298 267H417L493 191H635L721 140" stroke="#00daf7" stroke-width="4"/>
+  <g fill="#00daf7">
+    <circle cx="14" cy="396" r="10"/><circle cx="225" cy="340" r="8"/>
+    <circle cx="298" cy="267" r="8"/><circle cx="417" cy="267" r="6"/>
+    <circle cx="493" cy="191" r="8"/><circle cx="635" cy="191" r="5"/>
+    <circle cx="721" cy="140" r="14"/>
+  </g>
+  <style>
+    @media (prefers-reduced-motion: no-preference) {
+      #signal { animation: trace 3.8s ease-in-out 1; }
+      @keyframes trace { from { stroke-dashoffset: 80 } to { stroke-dashoffset: -1000 } }
+    }
+  </style>
+  <use id="signal" href="#route" style="stroke-dasharray:80 1200;stroke-dashoffset:-1000;filter:brightness(2)"/>
+</svg>

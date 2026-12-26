@@ -1,0 +1,102 @@
+---
+const routes = [
+  { name: 'get_calendar', query: 'What meetings do I have today?', terms: 'calendar meeting meetings schedule agenda event events appointments appointment availability' },
+  { name: 'get_weather', query: 'Will it rain in London?', terms: 'weather forecast forecasts rain raining rainy snow snowy snowing temperature wind windy sunny sun hot cold humidity umbrella cloudy storm' },
+  { name: 'search_docs', query: 'Find the API documentation', terms: 'search docs documentation api guide guides reference manual examples quickstart install tutorial' },
+];
+---
+<section id="playground" aria-labelledby="try-title">
+  <div>
+    <h2 id="try-title">Try a query</h2>
+    <form>
+      <input aria-label="Tool request" value={routes[1].query} required maxlength="250" />
+      <button>Run</button>
+    </form>
+    <div class="samples">
+      {routes.map(route => <button data-query={route.query}>{route.name.split('_')[1]}</button>)}
+    </div>
+    <p>Local keyword demo. No tools are executed.</p>
+    <output aria-live="polite"></output>
+  </div>
+  <div class="graph" aria-hidden="true">
+    {routes.map((route, index) => (
+      <div class:list={['branch', { selected: index === 1 }]} data-terms={route.terms}>
+        <svg viewBox="0 0 300 180" preserveAspectRatio="none">
+          <path d={['M10 90H80L140 30H276', 'M10 90H276', 'M10 90H80L140 150H276'][index]} pathLength="100"/>
+          <circle cx="10" cy="90" r="5"/>
+          <circle cx="80" cy="90" r="3"/>
+          <circle cx="276" cy={30+60*index} r="5"/>
+          <circle class="ring" cx="276" cy={30+60*index} r="12"/>
+          <circle class="ring" cx="276" cy={30+60*index} r="19"/>
+        </svg>
+        <span>{route.name}()</span>
+      </div>
+    ))}
+  </div>
+</section>
+<script>
+  const form = document.querySelector<HTMLFormElement>('#playground form')!;
+  const input = form.querySelector('input')!;
+  const output = document.querySelector('output')!;
+  const branches = Array.from(document.querySelectorAll<HTMLElement>('.branch'));
+  input.oninput = () => {
+    output.textContent = '';
+    branches.forEach(branch => branch.classList.remove('selected'));
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const words = new Set(input.value.toLowerCase().match(/[a-z]+/g));
+    const scores = branches.map(branch => branch.dataset.terms!.split(' ').filter(term => words.has(term)).length);
+    const best = Math.max(...scores);
+    const selected = best && scores.indexOf(best) === scores.lastIndexOf(best) ? scores.indexOf(best) : -1;
+    branches.forEach((branch, index) => {
+      branch.classList.toggle('selected', index === selected);
+      if (index === selected && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        branch.querySelector('path')!.animate(
+          [{ strokeDasharray: '100', strokeDashoffset: 100 }, { strokeDasharray: '100', strokeDashoffset: 0 }],
+          { duration: 450, easing: 'ease-out' }
+        );
+      }
+    });
+    output.textContent = selected >= 0
+      ? 'Selected ' + branches[selected].querySelector('span')!.textContent
+      : best ? 'Multiple matches. Try a more specific request.' : 'No match. Try calendar, weather or docs.';
+  };
+  document.querySelectorAll<HTMLButtonElement>('[data-query]').forEach(button => {
+    button.onclick = () => {
+      input.value = button.dataset.query!;
+      form.requestSubmit();
+    };
+  });
+</script>
+<style>
+  #playground { display: grid; grid-template-columns: 46% 54%; border-block: 1px solid var(--line); padding: 44px 0; }
+  #playground > div:first-child { padding-right: 12%; border-right: 1px solid var(--line); }
+  h2 { margin: 0 0 20px; font-size: 32px; }
+  form, .samples { display: flex; gap: 12px; }
+  input { min-width: 0; flex: 1; border: 1px solid #717983; background: transparent; padding: 12px; border-radius: 4px; }
+  form button { background: var(--accent); color: #05090c; padding: 0 24px; border-radius: 4px; font-weight: bold; }
+  .samples { margin-top: 10px; }
+  .samples button { padding: 4px 0; font: 14px var(--mono); color: var(--accent); }
+  button:hover { text-decoration: underline; }
+  p { font-size: 14px; margin-bottom: 0; }
+  output { display: block; min-height: 24px; font-size: 14px; }
+  .graph { position: relative; margin-left: 8%; background: radial-gradient(#20272d 1px, transparent 1px) 0 0/17px 17px; }
+  .branch { position: absolute; inset: 0; color: #a7b0ba; }
+  .selected { color: var(--accent); z-index: 1; }
+  svg { width: 64%; height: 100%; fill: currentColor; }
+  path, .ring { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }
+  .ring { opacity: 0; }
+  .selected .ring { opacity: .8; }
+  .selected path { stroke-width: 3; }
+  span { position: absolute; left: 66%; top: 50%; transform: translateY(-50%); font: clamp(14px,1.32vw,18px) var(--mono); }
+  .branch:first-child span { top: 16.67%; }
+  .branch:last-child span { top: 83.33%; }
+  @media (max-width: 900px) {
+    #playground { display: block; padding: 30px 0; }
+    #playground > div:first-child { padding: 0; border: none; }
+    .graph { margin: 0; height: 170px; }
+    svg { width: calc(100% - 128px); }
+    span { left: calc(100% - 120px); }
+  }
+</style>

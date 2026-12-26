@@ -1,30 +1,60 @@
 ---
 import DocsLayout from '../layouts/DocsLayout.astro';
-import ToolJourney from '../components/ToolJourney';
-import ProviderMatrix from '../components/ProviderMatrix';
-import { buildHighlightedJourneyStages } from '../lib/journey';
+import Playground from '../components/Playground.astro';
+import CodeBlock from '../components/CodeBlock.astro';
 import { SITE_VERSION } from '../lib/version';
 
-const stages = await buildHighlightedJourneyStages();
+const example = `import asyncio
+import dotfetch as dot
+
+@dot.register
+def square(number: int) -> int:
+    """Square a number."""
+    return number ** 2
+
+tools = asyncio.run(dot.fetch("Square a number", limit=1))
+print(tools[0]["function"]["name"])  # square`;
 ---
-<DocsLayout title="dotfetch Documentation">
-  <section class="hero">
-    <p class="eyebrow">Universal Tool Orchestration Platform</p>
-    <h1>Give every agent the right tools at the right moment.</h1>
-    <p class="lead">dotfetch is a Python library (v{SITE_VERSION}) for semantic tool routing, secure execution, provider schema conversion, MCP/A2A interoperability, and framework adapters. It replaces prompt-stuffing hundreds of tools with a governed retrieval-and-execution layer.</p>
-    <ul role="list" style="display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0; margin: 0; list-style: none;">
-      <li><a class="pill" href="/dotfetch/docs/getting-started/">Start the journey →</a></li>
-      <li><a class="pill" href="/dotfetch/docs/api/">API reference</a></li>
-      <li><a class="pill" href="/dotfetch/docs/frameworks/agent-framework/">Microsoft Agent Framework →</a></li>
-    </ul>
+<DocsLayout home title="dotfetch Documentation" description="Register Python functions and retrieve tools for an agent's next request.">
+  <section class="intro">
+    <div>
+      <h1>Dot<span>Fetch</span></h1>
+      <p>Tool discovery for AI agents</p>
+      <div class="actions">
+        <a href="/dotfetch/docs/getting-started/">Quickstart</a>
+        <div class="terminal"><span aria-hidden="true">$</span><code>uv add dotfetch</code><button aria-label="Copy uv command"></button></div>
+      </div>
+    </div>
+    <img src="/dotfetch/fetch.svg" alt="" width="850" height="430"/>
   </section>
-  <section class="grid">
-    <div class="card"><div class="kpi">~79–90%</div><h3>Less tool context</h3><p>Retrieve top-k tools instead of injecting the entire registry into every model call.</p></div>
-    <div class="card"><div class="kpi">1×</div><h3>Register once</h3><p>Transcode to OpenAI, Anthropic, Gemini, framework-native adapters, MCP, and A2A paths.</p></div>
-    <div class="card"><div class="kpi">0-trust</div><h3>Execution guardrails</h3><p>Policies, capabilities, timeouts, retries, rate limits, circuit breakers, and telemetry.</p></div>
+
+  <Playground />
+  <div class="guide">
+  <section class="install">
+    <h2>Installation</h2>
+    <div class="commands" role="group" aria-label="Package manager">
+      <button aria-pressed="true" data-command="uv add dotfetch">uv</button>
+      <button aria-pressed="false" data-command="pip install dotfetch">pip</button>
+    </div>
+    <div class="terminal"><span aria-hidden="true">$</span><code>uv add dotfetch</code><button class="copy" aria-label="Copy install command"></button></div>
+    <small>Python 3.10–3.14 · dotfetch v{SITE_VERSION}</small>
   </section>
-  <h2>Interactive implementation map</h2>
-  <ToolJourney client:load stages={stages} />
-  <h2>Current integration surface</h2>
-  <ProviderMatrix />
+
+  <h2>Find your first tool</h2>
+  <p>Look up a function by its description. You can run this locally without an API key.</p>
+  <CodeBlock code={example} title="example.py"/>
+  <h2>Next steps</h2>
+  <div class="next">
+    <a href="/dotfetch/docs/journey/">Walk through registration, retrieval and execution →</a>
+    <a href="/dotfetch/docs/providers/">Choose a model provider →</a>
+    <a href="/dotfetch/docs/frameworks/">Connect your agent framework →</a>
+  </div>
+  </div>
 </DocsLayout>
+<script>
+  const choices = document.querySelectorAll<HTMLButtonElement>('[data-command]');
+  choices.forEach(button => button.onclick = () => {
+    choices.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+    document.querySelector('.install code')!.textContent = button.dataset.command!;
+  });
+</script>

@@ -3,13 +3,16 @@ import DocsLayout from '../../layouts/DocsLayout.astro';
 import CodeBlock from '../../components/CodeBlock.astro';
 ---
 <DocsLayout title="Getting Started | dotfetch">
-  <h1>Getting started</h1>
-  <p class="lead">Install dotfetch, register your first tools, retrieve only relevant schemas, and execute chosen tool calls safely.</p>
-
-  <h2>Install</h2>
-  <CodeBlock lang="bash" code={`uv add dotfetch
-uv add "dotfetch[openai,lancedb,nomic,mcp,a2a]"
-# pip install dotfetch also works`} />
+  <div class="overview">
+    <div>
+      <h1>Getting started</h1>
+      <p class="lead">Register Python functions and find the tools that match a request.</p>
+      <h2>Installation</h2>
+      <div class="terminal"><span aria-hidden="true">$</span><code>uv add dotfetch</code></div>
+    </div>
+    <img src="/dotfetch/fetch.svg" width="850" height="430" alt=""/>
+  </div>
+  <p>You can also run <code>pip install dotfetch</code>. For the OpenAI example below, run <code>uv add "dotfetch[openai]"</code> and set <code>OPENAI_API_KEY</code> in your environment.</p>
 
   <h2>1. Import</h2>
   <CodeBlock lang="python" code={`import dotfetch as dot`} />
@@ -22,7 +25,10 @@ def get_weather(city: str) -> str:
     return f"The weather in {city} is 72°F and sunny."`} />
 
   <h2>3. Fetch the relevant tools for a prompt</h2>
-  <CodeBlock lang="python" code={`messages = [{"role": "user", "content": "What's the weather in San Francisco?"}]
+  <CodeBlock lang="python" code={`from openai import AsyncOpenAI
+
+client = AsyncOpenAI()
+messages = [{"role": "user", "content": "What's the weather in San Francisco?"}]
 tools = await dot.fetch(messages[0]["content"], limit=3, dialect="openai")
 
 response = await client.chat.completions.create(
@@ -66,3 +72,16 @@ async def ask_llm(prompt: str, *, tools=None):
     <a class="card" href="/dotfetch/docs/frameworks/agent-framework/"><h3>Microsoft Agent Framework</h3><p>Native ContextProvider integration for AF 1.x agents.</p></a>
   </div>
 </DocsLayout>
+
+<style>
+  .overview { display: grid; grid-template-columns: 55% 42%; gap: 3%; align-items: center; margin-bottom: 24px; }
+  img { width: 100%; height: auto; }
+  :global(html:not([data-theme="dark"])) .terminal { background: var(--soft); color: var(--text); }
+  :global(html:not([data-theme="dark"])) .terminal span { color: var(--accent); }
+  :global(html:not([data-theme="dark"])) .terminal :global(.copy) { background: transparent; color: var(--text); }
+  :global(html:not([data-theme="dark"])) .terminal :global(.copy:empty::before) { box-shadow: -4px -4px var(--soft), -5px -5px currentColor; }
+  @media(max-width: 680px) {
+    .overview { display: block; }
+    img { display: none; }
+  }
+</style>
